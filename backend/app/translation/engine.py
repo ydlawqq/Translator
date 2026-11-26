@@ -1,0 +1,628 @@
+# noqa: SIZE_OK — one pipeline orchestrator: run stages share engine-scoped
+# state (usage/cost accounting, mode fallback, progress), and cost estimation
+# reuses the same document plumbing; splitting would scatter that state.
+"""Translation Engine: document translation pipeline (instruction.md sections 8-10).
+
+Stages: download -> extract -> process -> translate -> generate PDF.
+Pure domain orchestration: DB state and SSE events live with the worker
+handler; the engine reports progress through the on_progress callback and
+returns the produced artifact.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import shutil
+import tempfile
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from app.arxiv.interfaces import get_arxiv_client
+from app.core.storage import LocalStorage, get_storage
+from app.processing.latex_build import LatexBuildError, compile_pdf
+from app.processing.latex_segmenter import (
+    PLACEHOLDER_CLOSE,
+    PLACEHOLDER_OPEN,
+    Segment,
+    mask_translatable,
+    rebuild_latex,
+    restore_placeholders,
+    segment_latex,
+    tokens_in_order,
+)
+from app.processing.pdf_extract import extract_text
+from app.processing.pdf_generate import render_pdf
+from app.processing.source_unpack import SourceUnpackError, find_main_tex, unpack_source
+from app.schemas.common import SUPPORTED_LANGUAGES
+from app.schemas.translation import EstimateCostResponse
+from app.translation.providers.base import ProviderError, TranslationModelProvider
+from app.worker import queue as taskqueue
+from app.worker import task_state
+
+logger = logging.getLogger(__name__)
+
+ProgressCallback = Callable[[str, int, str | None], Awaitable[None]]
+
+DEFAULT_CHUNK_CHAR_LIMIT = 6000
+TOKENS_PER_CHAR = 3.5
+MARKER_RE = re.compile("\u27e6B\\d+\u27e7\\s*")
+REQUIRED_TOKEN_RE = re.compile("\u27e6[A-Z]\\d+\u27e7")
+MAX_GLOSSARY_CHARS = 4000
+MAX_FALLBACK_BLOCKS = 400
+
+
+class TranslationEngineError(Exception):
+    """User-readable translation failure."""
+
+
+class PaperNotFoundError(TranslationEngineError):
+    pass
+
+
+class ArxivUnavailableError(TranslationEngineError):
+    pass
+
+
+@dataclass
+class _Chunk:
+    """A group of masked translatable segments sent to the model as one call."""
+
+    texts: list[str]
+    mappings: list[dict[str, str]]
+
+    @property
+    def char_len(self) -> int:
+        return sum(len(t) for t in self.texts)
+
+    @property
+    def text(self) -> str:
+        """The literal prompt payload: markers prefix each sub-segment."""
+        if len(self.texts) == 1:
+            return self.texts[0]
+        return "\n\n".join(
+            f"{PLACEHOLDER_OPEN}B{k}{PLACEHOLDER_CLOSE} {text}"
+            for k, text in enumerate(self.texts, start=1)
+        )
+
+    @property
+    def required_tokens(self) -> list[str]:
+        tokens = [t for m in self.mappings for t in m]
+        if len(self.texts) > 1:
+            tokens += [f"{PLACEHOLDER_OPEN}B{k}{PLACEHOLDER_CLOSE}" for k in range(1, len(self.texts) + 1)]
+        return tokens
+
+    def split_translation(self, raw: str) -> list[str] | None:
+        """Split the translated chunk back into per-segment strings, or None
+        when the structure (markers) did not survive."""
+        if len(self.texts) == 1:
+            return [raw.strip()]
+        parts = [p.strip() for p in MARKER_RE.split(raw)]
+        if parts and parts[0] == "":
+            parts = parts[1:]
+        if len(parts) != len(self.texts) or any(not p for p in parts):
+            return None
+        return parts
+
+
+@dataclass
+class TranslationRunResult:
+    file_path: str  # storage-relative
+    file_size: int
+    pages: int
+    mode: str  # latex | pdf
+    tokens_used: dict[str, int] = field(default_factory=dict)
+    actual_cost: float | None = None
+    status_message: str | None = None
+
+
+def _language_name(code: str) -> str:
+    return SUPPORTED_LANGUAGES.get(code, code)
+
+
+def _apply_translations(
+    blocks: list[dict[str, Any]],
+    items: list[tuple[str, dict[str, str]]],
+    translated: list[str | None],
+) -> None:
+    """Write restored translations back into the (page-order) blocks."""
+    for block, (_text, mapping), translation in zip(blocks, items, translated):
+        block["text"] = (
+            restore_placeholders(translation, mapping)
+            if translation
+            else str(block.get("text", ""))
+        )
+
+
+class TranslationEngine:
+    """Translates one arXiv document with a user-selected model."""
+
+    def __init__(
+        self,
+        provider: TranslationModelProvider,
+        *,
+        storage: LocalStorage | None = None,
+        arxiv: Any | None = None,
+    ) -> None:
+        self.provider = provider
+        self._storage = storage
+        self._arxiv = arxiv
+        self._usage = {"prompt_tokens": 0, "completion_tokens": 0}
+        self._cost = 0.0
+        self._cost_known = True
+
+    @property
+    def storage(self) -> LocalStorage:
+        if self._storage is None:
+            self._storage = get_storage()
+        return self._storage
+
+    @property
+    def arxiv(self) -> Any:
+        if self._arxiv is None:
+            self._arxiv = get_arxiv_client()
+        return self._arxiv
+
+    # ------------------------------------------------------------------ run
+
+    async def run(
+        self,
+        *,
+        task_id: str,
+        arxiv_id: str,
+        target_language: str,
+        model_id: str,
+        settings: dict[str, Any] | None = None,
+        budget_limit_usd: float | None = None,
+        on_progress: ProgressCallback,
+        paper_title: str | None = None,
+    ) -> TranslationRunResult:
+        settings = settings or {}
+        language = _language_name(target_language)
+        chunk_char_limit = int(settings.get("chunk_char_limit") or DEFAULT_CHUNK_CHAR_LIMIT)
+        max_blocks = max(1, int(settings.get("max_blocks_per_call") or 1))
+        keep_glossary = bool(settings.get("keep_glossary", True))
+
+        # download ---------------------------------------------------------
+        await on_progress("downloading", 2, "Downloading document from arXiv")
+        mode = "latex"
+        pdf_bytes: bytes | None = None
+        source_bytes = await self._fetch_source(arxiv_id)
+        if source_bytes is None:
+            mode = "pdf"
+            pdf_bytes = await self._fetch_pdf(arxiv_id)
+        await task_state.check_cancelled(task_id)
+
+        # extract ----------------------------------------------------------
+        await on_progress("extracting", 10, "Extracting document contents")
+        workdir = Path(tempfile.mkdtemp(prefix=f"transtalor-{task_id[:8]}-"))
+        try:
+            main_tex: Path | None = None
+            if mode == "latex":
+                try:
+                    unpack_source(source_bytes, workdir)
+                    main_tex = find_main_tex(workdir)
+                except SourceUnpackError as exc:
+                    logger.warning("Task %s: source unpack failed: %s", task_id, exc)
+                if main_tex is None:
+                    mode = "pdf"
+                    pdf_bytes = await self._fetch_pdf(arxiv_id)
+            blocks: list[dict[str, Any]] = []
+            if mode == "latex":
+                source = main_tex.read_text(encoding="utf-8", errors="replace")
+            else:
+                blocks = await asyncio.to_thread(extract_text, pdf_bytes)
+
+            # process ------------------------------------------------------
+            await on_progress("processing", 20, "Segmenting document")
+            if mode == "latex":
+                segments = await asyncio.to_thread(segment_latex, source)
+                items = self._mask_segments(segments)
+                glossary_text = self._latex_glossary_text(segments, items)
+            else:
+                segments = []
+                items = []
+                for block in blocks:
+                    masked, mapping = mask_translatable(str(block.get("text", "")))
+                    items.append((masked, mapping))
+                glossary_text = "\n\n".join(
+                    t for t, _ in items[:2]
+                )
+            chunks = self._build_chunks(items, chunk_char_limit, max_blocks)
+            await on_progress(
+                "processing", 30, f"Prepared {len(chunks)} block(s) for translation"
+            )
+
+            # translate ----------------------------------------------------
+            glossary: dict[str, str] = {}
+            if keep_glossary and glossary_text.strip():
+                glossary = await self._build_glossary(glossary_text, language, model_id)
+            translated_items: list[str | None] = [None] * len(items)
+            await self._translate_chunks(
+                task_id=task_id,
+                chunks=chunks,
+                translated=translated_items,
+                language=language,
+                target_language=target_language,
+                model_id=model_id,
+                glossary=glossary,
+                budget_limit_usd=budget_limit_usd,
+                on_progress=on_progress,
+            )
+
+            # generate PDF --------------------------------------------------
+            await on_progress("generating_pdf", 85, "Generating translated document")
+            status_note: str | None = None
+            fallback_done = False
+            if mode == "latex":
+                final_segments = self._rebuild_segments(segments, items, translated_items)
+                translated_source = rebuild_latex(final_segments)
+                main_tex.write_text(translated_source, encoding="utf-8")
+                try:
+                    pdf_bytes = await asyncio.to_thread(
+                        compile_pdf, workdir, main_tex, 180
+                    )
+                except LatexBuildError as exc:
+                    logger.warning(
+                        "Task %s: LaTeX compile failed, falling back to PDF mode: %s",
+                        task_id, exc,
+                    )
+                    status_note = (
+                        "LaTeX compilation failed; the document was re-translated "
+                        "in plain-text (PDF) mode instead"
+                    )
+                    mode = "pdf"
+                    if pdf_bytes is None:
+                        pdf_bytes = await self._fetch_pdf(arxiv_id)
+                    blocks = await asyncio.to_thread(extract_text, pdf_bytes)
+                    fb_items = [
+                        mask_translatable(str(b.get("text", ""))) for b in blocks[:MAX_FALLBACK_BLOCKS]
+                    ]
+                    fb_chunks = self._build_chunks(fb_items, chunk_char_limit, max_blocks)
+                    fb_translated: list[str | None] = [None] * len(fb_items)
+                    await self._translate_chunks(
+                        task_id=task_id,
+                        chunks=fb_chunks,
+                        translated=fb_translated,
+                        language=language,
+                        target_language=target_language,
+                        model_id=model_id,
+                        glossary=glossary,
+                        budget_limit_usd=budget_limit_usd,
+                        on_progress=on_progress,
+                        stage="generating_pdf",
+                    )
+                    _apply_translations(blocks[:MAX_FALLBACK_BLOCKS], fb_items, fb_translated)
+                    blocks = blocks[:MAX_FALLBACK_BLOCKS]
+                    fallback_done = True
+            if mode == "pdf":
+                if not fallback_done:
+                    _apply_translations(blocks, items, translated_items)
+                title = paper_title or arxiv_id
+                pdf_bytes = await asyncio.to_thread(render_pdf, blocks, title, target_language)
+
+            pages = await asyncio.to_thread(self._count_pages, pdf_bytes)
+            # result ---------------------------------------------------------
+            parts = ["translations", task_id, "translated.pdf"]
+            await asyncio.to_thread(self.storage.write, parts, pdf_bytes)
+            return TranslationRunResult(
+                file_path="/".join(parts),
+                file_size=len(pdf_bytes),
+                pages=pages,
+                mode=mode,
+                tokens_used=dict(self._usage),
+                actual_cost=self._cost if self._cost_known else None,
+                status_message=status_note,
+            )
+        finally:
+            await asyncio.to_thread(shutil.rmtree, workdir, ignore_errors=True)
+
+    # ------------------------------------------------------------ stages
+
+    def _mask_segments(self, segments: list[Segment]) -> list[tuple[str, dict[str, str]]]:
+        items: list[tuple[str, dict[str, str]]] = []
+        offset = 1
+        for segment in segments:
+            if not segment.translatable:
+                continue
+            masked, mapping = mask_translatable(segment.text, start=offset)
+            items.append((masked, mapping))
+            offset += len(mapping)
+        return items
+
+    def _latex_glossary_text(
+        self, segments: list[Segment], items: list[tuple[str, dict[str, str]]]
+    ) -> str:
+        """Excerpt for glossary extraction: the first translatable segments
+        (right after \\begin{abstract} when one exists)."""
+        return "\n\n".join(t for t, _ in items[:2])[:MAX_GLOSSARY_CHARS]
+
+    def _build_chunks(
+        self, items: list[tuple[str, dict[str, str]]], char_limit: int, max_blocks: int
+    ) -> list[_Chunk]:
+        """Greedy grouping in document order up to the char/block limits."""
+        chunks: list[_Chunk] = []
+        current: list[tuple[str, dict[str, str]]] = []
+        for item in items:
+            prospective = sum(len(t) for t, _ in current) + len(item[0])
+            if current and (
+                len(current) + 1 > max_blocks or prospective > char_limit
+            ):
+                chunks.append(
+                    _Chunk(
+                        texts=[t for t, _ in current],
+                        mappings=[m for _, m in current],
+                    )
+                )
+                current = []
+            current.append(item)
+        if current:
+            chunks.append(
+                _Chunk(texts=[t for t, _ in current], mappings=[m for _, m in current])
+            )
+        return chunks
+
+    async def _build_glossary(
+        self,
+        excerpt: str,
+        language: str,
+        model_id: str,
+    ) -> dict[str, str]:
+        from app.translation.providers.openai_compatible import (
+            build_glossary_prompt,
+            parse_glossary_json,
+        )
+
+        system, user = build_glossary_prompt(excerpt, language)
+        for attempt in (1, 2):
+            try:
+                raw = await self.provider.complete(system, user, model_id)
+                self._account_usage(model_id)
+                glossary = parse_glossary_json(raw)
+                if glossary:
+                    logger.info("Glossary built: %d terms", len(glossary))
+                    return glossary
+            except (ProviderError, ValueError) as exc:
+                logger.warning("Glossary attempt %d failed: %s", attempt, exc)
+        logger.warning("Continuing without glossary")
+        return {}
+
+    async def _translate_chunks(
+        self,
+        *,
+        task_id: str,
+        chunks: list[_Chunk],
+        translated: list[str | None],
+        language: str,
+        target_language: str,
+        model_id: str,
+        glossary: dict[str, str],
+        budget_limit_usd: float | None,
+        on_progress: ProgressCallback,
+        stage: str = "translating",
+    ) -> None:
+        total = len(chunks)
+        for index, chunk in enumerate(chunks):
+            await task_state.check_cancelled(task_id)
+            percent = 30 + int(55 * (index + 1) / total) if stage == "translating" else 88
+            message = f"Block {index + 1}/{total}"
+            if stage != "translating":
+                message = f"Fallback translation {index + 1}/{total}"
+
+            cache_key = hashlib.sha256(
+                f"{self.provider.provider_id}|{model_id}|{target_language}|{chunk.text}".encode()
+            ).hexdigest()
+            parts: list[str] | None = None
+            cached = await taskqueue.cache_get(cache_key)
+            if cached:
+                try:
+                    loaded = json.loads(cached)
+                    if isinstance(loaded, list) and self._valid_parts(chunk, loaded):
+                        parts = loaded
+                except json.JSONDecodeError:
+                    logger.warning("Corrupt cache entry %s ignored", cache_key[:12])
+
+            if parts is None:
+                parts = await self._translate_chunk_once(
+                    chunk, language, model_id, glossary, strict=False
+                )
+                await taskqueue.cache_set(cache_key, json.dumps(parts, ensure_ascii=False))
+
+            self._enforce_budget(budget_limit_usd)
+            for local, part in enumerate(parts):
+                global_index = sum(len(c.texts) for c in chunks[:index]) + local
+                translated[global_index] = part
+            await on_progress(stage, percent, message)
+        # A None left here would ship an untranslated block silently; fail loud.
+        if any(t is None for t in translated):
+            raise TranslationEngineError("Internal error: some blocks were not translated")
+
+    def _valid_parts(self, chunk: _Chunk, parts: list[Any]) -> bool:
+        if len(parts) != len(chunk.texts):
+            return False
+        for part, mapping in zip(parts, chunk.mappings):
+            if not isinstance(part, str) or not part.strip():
+                return False
+            if tokens_in_order(part, list(mapping)):
+                return False
+        return True
+
+    async def _translate_chunk_once(
+        self,
+        chunk: _Chunk,
+        language: str,
+        model_id: str,
+        glossary: dict[str, str],
+        strict: bool,
+    ) -> list[str]:
+        context = self._chunk_context(glossary, strict)
+        raw = await self.provider.translate(chunk.text, language, model_id, context)
+        self._account_usage(model_id)
+        parts = chunk.split_translation(raw)
+        if parts is None or not self._valid_parts(chunk, parts):
+            if not strict:
+                logger.info("Chunk translation incomplete; retrying once (strict)")
+                return await self._translate_chunk_once(
+                    chunk, language, model_id, glossary, strict=True
+                )
+            missing = tokens_in_order(raw, chunk.required_tokens)
+            detail = (
+                f"({', '.join(missing[:5])})" if missing else "(structure or block markers)"
+            )
+            raise TranslationEngineError(
+                "Translation incomplete: the model dropped required placeholder "
+                f"tokens {detail}. Please retry or choose another model."
+            )
+        return parts
+
+    def _chunk_context(self, glossary: dict[str, str], strict: bool) -> str:
+        parts: list[str] = []
+        if glossary:
+            parts.append(
+                "Glossary of domain terms (translate consistently):\n"
+                + json.dumps(glossary, ensure_ascii=False, indent=0)
+            )
+        if strict:
+            parts.append(
+                "CRITICAL: the previous answer was incomplete. You MUST keep every "
+                f"{PLACEHOLDER_OPEN}...\u27e7 placeholder token exactly as written, "
+                "and preserve the ⟦B<number>⟧ block markers."
+            )
+        return "\n\n".join(parts)
+
+    def _rebuild_segments(
+        self,
+        segments: list[Segment],
+        items: list[tuple[str, dict[str, str]]],
+        translated: list[str | None],
+    ) -> list[Segment]:
+        out: list[Segment] = []
+        cursor = 0
+        for segment in segments:
+            if not segment.translatable:
+                out.append(segment)
+                continue
+            translation = translated[cursor] if cursor < len(translated) else None
+            mapping = items[cursor][1] if cursor < len(items) else {}
+            cursor += 1
+            if translation is None:
+                out.append(segment)
+            else:
+                text = restore_placeholders(translation, mapping)
+                out.append(Segment(text=text, translatable=True, kind="text"))
+        return out
+
+    def _account_usage(self, model_id: str) -> None:
+        usage = self.provider.consume_usage()
+        self._usage["prompt_tokens"] += usage.get("prompt_tokens", 0)
+        self._usage["completion_tokens"] += usage.get("completion_tokens", 0)
+        try:
+            model_cost = self.provider.estimate_cost(
+                usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), model_id
+            )
+        except Exception:  # noqa: BLE001 - cost accounting must never break translation
+            model_cost = None
+        if model_cost is None:
+            if self._cost_known:
+                logger.info("Provider prices unknown; cost estimation disabled for this run")
+            self._cost_known = False
+        else:
+            self._cost += model_cost
+
+    def _enforce_budget(self, budget_limit_usd: float | None) -> None:
+        if budget_limit_usd is None or not self._cost_known:
+            return
+        if self._cost > budget_limit_usd:
+            raise TranslationEngineError(
+                f"Translation stopped: estimated cost ${self._cost:.4f} exceeds "
+                f"the budget limit of ${budget_limit_usd:.2f}"
+            )
+
+    # -------------------------------------------------------------- helpers
+
+    async def _fetch_source(self, arxiv_id: str) -> bytes | None:
+        try:
+            return await self.arxiv.fetch_source(arxiv_id)
+        except Exception as exc:  # ArxivError protocol: transport/API failure
+            raise ArxivUnavailableError(
+                f"Failed to download LaTeX source for {arxiv_id}: {exc}"
+            ) from exc
+
+    async def _fetch_pdf(self, arxiv_id: str) -> bytes:
+        try:
+            return await self.arxiv.fetch_pdf(arxiv_id)
+        except Exception as exc:
+            raise ArxivUnavailableError(
+                f"Failed to download PDF for {arxiv_id}: {exc}"
+            ) from exc
+
+    @staticmethod
+    def _count_pages(pdf_bytes: bytes) -> int:
+        import pymupdf
+
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+            return doc.page_count
+
+
+# --------------------------------------------------------------- cost estimate
+
+
+async def estimate_document_cost(
+    provider: TranslationModelProvider,
+    arxiv_id: str,
+    target_language: str,
+    model_id: str,
+    *,
+    arxiv: Any | None = None,
+) -> EstimateCostResponse:
+    """Estimate tokens/cost for translating one document (cached download)."""
+    engine = TranslationEngine(provider, arxiv=arxiv)
+    client = engine.arxiv
+    try:
+        metadata = await client.get_metadata(arxiv_id)
+    except Exception as exc:
+        raise ArxivUnavailableError(f"arXiv request failed: {exc}") from exc
+    if metadata is None:
+        raise PaperNotFoundError(f"Paper {arxiv_id} not found on arXiv")
+
+    chars = 0
+    source = None
+    try:
+        source = await client.fetch_source(arxiv_id)
+    except Exception as exc:
+        raise ArxivUnavailableError(f"Failed to download document: {exc}") from exc
+    if source is not None:
+        with tempfile.TemporaryDirectory(prefix="transtalor-est-") as tmp:
+            try:
+                unpack_source(source, Path(tmp))
+                main_tex = find_main_tex(Path(tmp))
+                if main_tex is not None:
+                    chars = len(main_tex.read_text(encoding="utf-8", errors="replace"))
+            except SourceUnpackError:
+                chars = 0
+    if chars == 0:
+        pdf_bytes = await engine._fetch_pdf(arxiv_id)
+        blocks = await asyncio.to_thread(extract_text, pdf_bytes)
+        chars = sum(len(str(b.get("text", ""))) for b in blocks)
+
+    tokens = max(1, int(chars / TOKENS_PER_CHAR))
+    response = EstimateCostResponse(
+        model_id=model_id,
+        arxiv_id=arxiv_id,
+        estimated_input_tokens=tokens,
+        estimated_output_tokens=tokens,
+    )
+    if not await provider.check_availability(model_id):
+        response.message = "Model is not available"
+        return response
+    cost = provider.estimate_cost(tokens, tokens, model_id)
+    if cost is None:
+        response.message = "Prices are not configured for this model; estimation unavailable"
+        return response
+    response.estimated_cost = round(cost, 6)
+    response.cost_estimation_available = True
+    return response

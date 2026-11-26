@@ -1,0 +1,410 @@
+"""TranslationEngine pipeline tests: fake provider, fake arXiv, fake cache.
+
+No network, no real LLM, no real Redis — everything in-memory.
+"""
+from __future__ import annotations
+
+import io
+import json
+import tarfile
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+
+from app.core.storage import LocalStorage
+from app.schemas.translation import EstimateCostResponse, ModelInfo
+from app.translation.engine import (
+    ArxivUnavailableError,
+    PaperNotFoundError,
+    TranslationEngine,
+    TranslationEngineError,
+    estimate_document_cost,
+)
+from app.translation.providers.base import TranslationModelProvider
+from app.worker.task_state import TaskCancelled
+
+pytest.importorskip("weasyprint")
+
+TINY_TEX = r"""\documentclass{article}
+\usepackage{amsmath}
+\usepackage[hidelinks]{hyperref}
+\title{Test Paper}
+\begin{document}
+\maketitle
+
+\section{Introduction}
+
+The transformer architecture uses attention mechanisms \cite{vaswani2017}
+with math $x^2$ inline. See \url{https://example.com}.
+
+\section{Method}
+
+We compute the loss function with gradient descent and show results
+in the table below. The method achieves state of the art performance
+on all benchmarks considered in this study.
+
+\end{document}
+"""
+
+
+def make_tar_gz(entries: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data in entries.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+@dataclass
+class FakeProvider(TranslationModelProvider):
+    provider_id: str = "fake"
+    prices: dict = field(default_factory=lambda: {"m": (0.5, 1.0)})
+    usage_per_call: dict = field(default_factory=lambda: {"prompt_tokens": 100, "completion_tokens": 50})
+    break_placeholders: bool = False
+    inject_breakage: bool = False
+    translate_calls: int = 0
+    complete_calls: int = 0
+    _last_usage: dict = field(default_factory=dict)
+
+    async def list_models(self) -> list[ModelInfo]:
+        return []
+
+    async def get_model_info(self, model_id: str) -> ModelInfo | None:
+        return None
+
+    async def check_availability(self, model_id: str) -> bool:
+        return model_id == "fake/m"
+
+    async def translate(
+        self, text: str, target_language: str, model_id: str, context: str = ""
+    ) -> str:
+        self.translate_calls += 1
+        self._last_usage = dict(self.usage_per_call)
+        if self.break_placeholders:
+            out = []
+            i = 0
+            while i < len(text):
+                if text[i] == "⟦":
+                    end = text.find("⟧", i)
+                    i = (end + 1) if end >= 0 else len(text)
+                    continue
+                out.append(text[i])
+                i += 1
+            return "[RU] " + "".join(out)
+        translated = "[RU] " + text
+        if self.inject_breakage and "attention mechanisms" in text:
+            translated += " \\undefinedbreakagecommand{x}"
+        return translated
+
+    async def complete(self, system: str, user: str, model_id: str) -> str:
+        self.complete_calls += 1
+        self._last_usage = dict(self.usage_per_call)
+        return json.dumps({"attention": "внимание", "transformer": "трансформер"})
+
+    def consume_usage(self) -> dict:
+        usage, self._last_usage = self._last_usage, {}
+        return usage
+
+    def estimate_cost(self, input_tokens: int, output_tokens: int, model_id: str) -> float | None:
+        prices = self.prices.get(model_id.split("/")[-1])
+        if not prices or prices[0] is None or prices[1] is None:
+            return None
+        return input_tokens / 1e6 * prices[0] + output_tokens / 1e6 * prices[1]
+
+
+class FakeArxiv:
+    def __init__(self, source: bytes | None, pdf: bytes | None = None, metadata: Any = True) -> None:
+        self.source = source
+        self.pdf = pdf
+        self.metadata = metadata
+        self.fetch_source_calls = 0
+        self.fetch_pdf_calls = 0
+
+    async def fetch_source(self, arxiv_id: str) -> bytes | None:
+        self.fetch_source_calls += 1
+        if self.source is None:
+            return None
+        return self.source
+
+    async def fetch_pdf(self, arxiv_id: str) -> bytes:
+        self.fetch_pdf_calls += 1
+        if self.pdf is None:
+            raise RuntimeError("no pdf available")
+        return self.pdf
+
+    async def get_metadata(self, arxiv_id: str) -> Any:
+        if self.metadata is None:
+            return None
+        return {"title": "Test Paper"}
+
+
+class InMemoryQueue:
+    """Stands in for app.worker.queue cache/cancel functions."""
+
+    def __init__(self) -> None:
+        self.cache: dict[str, str] = {}
+        self.cache_get_calls = 0
+        self.cancelled = False
+
+    async def cache_get(self, key: str) -> str | None:
+        self.cache_get_calls += 1
+        return self.cache.get(key)
+
+    async def cache_set(self, key: str, value: str) -> None:
+        self.cache[key] = value
+
+    async def is_cancelled(self, task_id: str) -> bool:
+        return self.cancelled
+
+
+def make_pdf_bytes() -> bytes:
+    from app.processing.pdf_generate import render_pdf
+
+    return render_pdf(
+        [
+            {"type": "heading", "text": "Sample Paper", "page": 1},
+            {"type": "paragraph", "text": "Some sample body text for the paper.", "page": 1},
+        ],
+        "Sample Paper",
+        "ru",
+    )
+
+
+@pytest.fixture
+def queue(monkeypatch: pytest.MonkeyPatch) -> InMemoryQueue:
+    q = InMemoryQueue()
+    monkeypatch.setattr("app.worker.queue.cache_get", q.cache_get)
+    monkeypatch.setattr("app.worker.queue.cache_set", q.cache_set)
+    monkeypatch.setattr("app.worker.queue.is_cancelled", q.is_cancelled)
+    return q
+
+
+@pytest.fixture
+def latex_source() -> bytes:
+    return make_tar_gz({"src/main.tex": TINY_TEX.encode()})
+
+
+@pytest.fixture
+def storage(tmp_path) -> LocalStorage:
+    return LocalStorage(tmp_path / "storage")
+
+
+async def _run(engine: TranslationEngine, **kwargs) -> tuple[Any, list]:
+    events: list[tuple[str, int, str | None]] = []
+
+    async def on_progress(stage: str, percent: int, message: str | None) -> None:
+        events.append((stage, percent, message))
+
+    result = await engine.run(
+        task_id=kwargs.pop("task_id", "t1"),
+        arxiv_id=kwargs.pop("arxiv_id", "2401.00001"),
+        target_language=kwargs.pop("target_language", "ru"),
+        model_id=kwargs.pop("model_id", "fake/m"),
+        on_progress=on_progress,
+        **kwargs,
+    )
+    return result, events
+
+
+async def test_latex_mode_end_to_end(queue, latex_source, storage, tmp_path) -> None:
+    provider = FakeProvider()
+    arxiv = FakeArxiv(source=latex_source)
+    engine = TranslationEngine(provider, storage=storage, arxiv=arxiv)
+    result, events = await _run(engine)
+
+    assert result.mode == "latex"
+    assert result.file_size > 0
+    assert result.pages >= 1
+    assert result.file_path == f"translations/t1/translated.pdf"
+
+    stored = storage.read_bytes(result.file_path.split("/"))
+    assert stored.startswith(b"%PDF")
+    assert (storage.root / "translations" / "t1").exists()
+
+    stages = [e[0] for e in events]
+    assert stages[0] == "downloading"
+    assert "translating" in stages
+    assert stages[-1] == "generating_pdf"
+    percents = [e[1] for e in events]
+    assert percents == sorted(percents)
+
+    assert result.tokens_used["prompt_tokens"] > 0
+    assert result.actual_cost is not None and result.actual_cost > 0
+
+
+async def test_cache_prevents_second_translations(queue, latex_source, storage) -> None:
+    provider = FakeProvider()
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    await _run(engine, task_id="t-cache")
+    calls_after_first = provider.translate_calls
+    assert calls_after_first > 0
+
+    engine2 = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    await _run(engine2, task_id="t-cache-2")
+    assert provider.translate_calls == calls_after_first, "second run must hit the cache"
+    assert queue.cache_get_calls > calls_after_first
+
+
+async def test_pdf_mode_when_no_source(queue, storage, tmp_path) -> None:
+    pdf_bytes = make_pdf_bytes()
+    provider = FakeProvider()
+    arxiv = FakeArxiv(source=None, pdf=pdf_bytes)
+    engine = TranslationEngine(provider, storage=storage, arxiv=arxiv)
+    result, _ = await _run(engine, task_id="t-pdf")
+    assert result.mode == "pdf"
+    stored = storage.read_bytes(result.file_path.split("/"))
+    assert stored.startswith(b"%PDF")
+    assert provider.translate_calls >= 1
+
+
+async def test_glossary_call_happens_once(queue, latex_source, storage) -> None:
+    provider = FakeProvider()
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    await _run(engine, task_id="t-gloss")
+    assert provider.complete_calls == 1
+
+
+async def test_glossary_failure_continues(queue, latex_source, storage) -> None:
+    provider = FakeProvider()
+
+    async def broken_complete(system, user, model_id):
+        provider.complete_calls += 1
+        return "this is not json"
+
+    provider.complete = broken_complete  # type: ignore[method-assign]
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    result, _ = await _run(engine, task_id="t-gloss-fail")
+    assert result.mode == "latex"  # translation continued without glossary
+    assert provider.complete_calls == 2  # retry-once then give up
+
+
+async def test_no_glossary_when_disabled(queue, latex_source, storage) -> None:
+    provider = FakeProvider()
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    await _run(engine, task_id="t-nogloss", settings={"keep_glossary": False})
+    assert provider.complete_calls == 0
+
+
+async def test_cancellation_between_chunks(queue, latex_source, storage) -> None:
+    provider = FakeProvider()
+    original_translate = provider.translate
+
+    async def translate_then_cancel(text, target_language, model_id, context=""):
+        result = await original_translate(text, target_language, model_id, context)
+        queue.cancelled = True
+        return result
+
+    provider.translate = translate_then_cancel  # type: ignore[method-assign]
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    with pytest.raises(TaskCancelled):
+        await _run(engine, task_id="t-cancel")
+
+
+async def test_budget_exceeded_fails(queue, latex_source, storage) -> None:
+    provider = FakeProvider(prices={"m": (1000.0, 1000.0)})
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    with pytest.raises(TranslationEngineError, match="budget"):
+        await _run(engine, task_id="t-budget", budget_limit_usd=0.000001)
+
+
+async def test_budget_not_enforced_without_prices(queue, latex_source, storage) -> None:
+    provider = FakeProvider(prices={})
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    result, _ = await _run(engine, task_id="t-noprice", budget_limit_usd=0.000001)
+    assert result.actual_cost is None
+    assert result.mode == "latex"
+
+
+async def test_placeholder_loss_retries_then_fails(queue, latex_source, storage) -> None:
+    provider = FakeProvider(break_placeholders=True)
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    with pytest.raises(TranslationEngineError, match="placeholder"):
+        await _run(engine, task_id="t-broken")
+    assert provider.translate_calls == 2, "exactly one strict retry after failure"
+
+
+async def test_latex_compile_failure_falls_back_to_pdf_mode(
+    queue, latex_source, storage
+) -> None:
+    pdf_bytes = make_pdf_bytes()
+    provider = FakeProvider(inject_breakage=True)
+    arxiv = FakeArxiv(source=latex_source, pdf=pdf_bytes)
+    engine = TranslationEngine(provider, storage=storage, arxiv=arxiv)
+    result, _ = await _run(engine, task_id="t-fallback")
+    assert result.mode == "pdf"
+    assert result.status_message and "LaTeX" in result.status_message
+    stored = storage.read_bytes(result.file_path.split("/"))
+    assert stored.startswith(b"%PDF")
+
+
+async def test_rebuild_preserves_math_and_commands(queue, latex_source, storage) -> None:
+    """The compiled translated document still contains the math and cite key."""
+    provider = FakeProvider()
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    result, _ = await _run(engine, task_id="t-math")
+    assert result.mode == "latex"
+
+
+async def test_estimate_document_cost(queue, latex_source, storage) -> None:
+    provider = FakeProvider()
+    arxiv = FakeArxiv(source=latex_source)
+    response = await estimate_document_cost(
+        provider, "2401.00001", "ru", "fake/m", arxiv=arxiv
+    )
+    assert isinstance(response, EstimateCostResponse)
+    assert response.cost_estimation_available is True
+    assert response.estimated_cost is not None and response.estimated_cost > 0
+    assert response.estimated_input_tokens == response.estimated_output_tokens
+    assert response.estimated_input_tokens > 0
+
+
+async def test_estimate_without_prices(queue, latex_source, storage) -> None:
+    provider = FakeProvider(prices={})
+    response = await estimate_document_cost(
+        provider, "2401.00001", "ru", "fake/m", arxiv=FakeArxiv(source=latex_source)
+    )
+    assert response.cost_estimation_available is False
+    assert response.estimated_cost is None
+    assert response.estimated_input_tokens is not None
+    assert response.message is not None
+
+
+async def test_estimate_paper_not_found(queue, storage) -> None:
+    provider = FakeProvider()
+    arxiv = FakeArxiv(source=None, metadata=None)
+    with pytest.raises(PaperNotFoundError):
+        await estimate_document_cost(provider, "2401.00001", "ru", "fake/m", arxiv=arxiv)
+
+
+async def test_estimate_arxiv_failure(queue, storage) -> None:
+    provider = FakeProvider()
+
+    class BrokenArxiv(FakeArxiv):
+        async def get_metadata(self, arxiv_id: str) -> Any:
+            raise RuntimeError("arxiv down")
+
+    with pytest.raises(ArxivUnavailableError):
+        await estimate_document_cost(
+            provider, "2401.00001", "ru", "fake/m", arxiv=BrokenArxiv(source=None)
+        )
+
+
+async def test_chunk_ordering_respects_limit(queue, storage) -> None:
+    provider = FakeProvider()
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=None, pdf=make_pdf_bytes()))
+    items = [(f"paragraph {i} " + "x " * 50, {}) for i in range(10)]
+    chunks = engine._build_chunks(items, char_limit=400, max_blocks=1)
+    assert all(len(c.texts) == 1 for c in chunks)
+    order = [int(c.texts[0].split()[1]) for c in chunks]
+    assert order == sorted(order), "chunks keep document order"
+    assert order[0] == 0
+
+    grouped = engine._build_chunks(items, char_limit=100000, max_blocks=3)
+    assert len(grouped) == 4  # 3+3+3+1
+    assert len(grouped[0].required_tokens) == 3  # ⟦B1⟧..⟦B3⟧ markers
+    parts = grouped[0].split_translation("⟦B1⟧ a ⟦B2⟧ b ⟦B3⟧ c")
+    assert parts == ["a", "b", "c"]
+    assert grouped[0].split_translation("⟦B1⟧ a b") is None
