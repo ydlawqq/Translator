@@ -25,6 +25,7 @@ from typing import Any
 from app.arxiv.interfaces import get_arxiv_client
 from app.core.storage import LocalStorage, get_storage
 from app.processing.latex_build import LatexBuildError, compile_pdf
+from app.processing.latex_preamble import ensure_babel_support
 from app.processing.latex_segmenter import (
     PLACEHOLDER_CLOSE,
     PLACEHOLDER_OPEN,
@@ -262,6 +263,14 @@ class TranslationEngine:
                 final_segments = self._rebuild_segments(segments, items, translated_items)
                 translated_source = rebuild_latex(final_segments)
                 main_tex.write_text(translated_source, encoding="utf-8")
+                injected = await asyncio.to_thread(
+                    ensure_babel_support, main_tex, target_language
+                )
+                if injected:
+                    logger.info(
+                        "Task %s: injected babel/fontenc (%s) for translated output",
+                        task_id, target_language,
+                    )
                 try:
                     pdf_bytes = await asyncio.to_thread(
                         compile_pdf, workdir, main_tex, 180
