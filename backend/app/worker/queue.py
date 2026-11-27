@@ -43,6 +43,14 @@ async def dequeue_task(timeout: int = 5) -> str | None:
         await r.aclose()
 
 
+async def queued_task_ids() -> list[str]:
+    r = _redis()
+    try:
+        return await r.lrange(QUEUE_KEY, 0, -1)
+    finally:
+        await r.aclose()
+
+
 async def publish_event(task_id: str, event: dict[str, Any]) -> None:
     r = _redis()
     try:

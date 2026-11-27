@@ -19,6 +19,7 @@ from app.translation.engine import (
     TranslationEngineError,
     TranslationRunResult,
 )
+from app.translation.providers.base import ProviderError
 from app.worker import queue as taskqueue
 from app.worker.handlers import register
 from app.worker.task_state import TaskCancelled, cancel_task, fail_task, update_status
@@ -66,12 +67,18 @@ async def handle_translation(session: AsyncSession, task_id: str) -> None:
     except TaskCancelled:
         await cancel_task(session, task_id)
         return
+    except ProviderError as exc:
+        await _fail(session, task_id, exc.user_message or str(exc))
+        return
     except TranslationEngineError as exc:
         await _fail(session, task_id, str(exc))
         return
     except Exception:
         logger.exception("Task %s crashed unexpectedly", task_id)
         await _fail(session, task_id, "Internal translation error; please retry")
+        return
+    if await taskqueue.is_cancelled(task.id):
+        await cancel_task(session, task_id)
         return
     await _complete(session, task, result)
 
