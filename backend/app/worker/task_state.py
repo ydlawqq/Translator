@@ -15,6 +15,8 @@ from app.worker import queue as taskqueue
 
 logger = logging.getLogger(__name__)
 
+TERMINAL_STATUSES = ("completed", "failed", "cancelled")
+
 
 class TaskCancelled(Exception):
     """Raised inside handlers when the user requested cancellation."""
@@ -37,6 +39,15 @@ async def update_status(
     task = await session.get(TranslationTask, task_id)
     if task is None:
         raise ValueError(f"Task {task_id} not found")
+    await session.refresh(task, ["status"])
+    if task.status in TERMINAL_STATUSES and status != task.status:
+        # Terminal state is final: late worker updates (possibly holding a stale
+        # identity-mapped object) must not resurrect or overwrite it.
+        logger.info(
+            "Task %s is terminal (%s); ignoring transition to %s",
+            task_id, task.status, status,
+        )
+        return task
     task.status = status
     if status_message is not None:
         task.status_message = status_message
@@ -68,7 +79,10 @@ async def fail_task(session: AsyncSession, task_id: str, error: str) -> None:
         await update_status(session, task_id, "failed", status_message=error)
     except Exception:  # pragma: no cover
         logger.exception("Failed to mark task %s as failed", task_id)
-    await taskqueue.clear_cancel(task_id)
+    try:
+        await taskqueue.clear_cancel(task_id)
+    except Exception:  # pragma: no cover
+        logger.exception("Could not clear cancel flag for task %s", task_id)
 
 
 async def cancel_task(session: AsyncSession, task_id: str) -> None:
@@ -78,4 +92,7 @@ async def cancel_task(session: AsyncSession, task_id: str) -> None:
         )
     except Exception:  # pragma: no cover
         logger.exception("Failed to mark task %s as cancelled", task_id)
-    await taskqueue.clear_cancel(task_id)
+    try:
+        await taskqueue.clear_cancel(task_id)
+    except Exception:  # pragma: no cover
+        logger.exception("Could not clear cancel flag for task %s", task_id)

@@ -46,6 +46,7 @@ from app.translation.engine import (
 )
 from app.translation.providers.registry import get_registry
 from app.worker import queue as taskqueue
+from app.worker.task_state import update_status
 
 logger = logging.getLogger(__name__)
 
@@ -289,8 +290,10 @@ async def cancel_translation(task_id: str, db: AsyncSession = Depends(get_db)) -
             detail=f"Task is already {task.status} and cannot be cancelled",
         )
     await taskqueue.request_cancel(task_id)
-    status = "cancelled" if task.status == "queued" else "cancelling"
-    return {"task_id": task_id, "status": status, "detail": None}
+    # Cancel is terminal immediately: UI must not wait for the worker, and a dead
+    # worker must not leave the task spinning in a progress status forever.
+    await update_status(db, task_id, "cancelled", status_message="Cancelled by user")
+    return {"task_id": task_id, "status": "cancelled", "detail": None}
 
 
 @router.post(

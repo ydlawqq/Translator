@@ -352,11 +352,16 @@ class TestListAndDetail:
 class TestCancel:
     async def test_cancel_queued(self, client, db_session, monkeypatch) -> None:
         cancel_calls: list[str] = []
+        published: list[dict] = []
 
         async def fake_request_cancel(task_id: str) -> None:
             cancel_calls.append(task_id)
 
+        async def fake_publish(task_id: str, event: dict) -> None:
+            published.append(event)
+
         monkeypatch.setattr("app.worker.queue.request_cancel", fake_request_cancel)
+        monkeypatch.setattr("app.worker.queue.publish_event", fake_publish)
         task = TranslationTask(arxiv_id="1", target_language="ru", model_id="m", status="queued")
         db_session.add(task)
         await db_session.commit()
@@ -366,17 +371,27 @@ class TestCancel:
         data = response.json()
         assert data == {"task_id": task.id, "status": "cancelled", "detail": None}
         assert cancel_calls == [task.id]
+        await db_session.refresh(task)
+        assert task.status == "cancelled"
+        assert published and published[-1]["status"] == "cancelled"
 
-    async def test_cancel_running_returns_cancelling(self, client, db_session, monkeypatch) -> None:
+    async def test_cancel_running_is_immediate(self, client, db_session, monkeypatch) -> None:
         async def fake_request_cancel(task_id: str) -> None:
             return None
 
+        async def fake_publish(task_id: str, event: dict) -> None:
+            return None
+
         monkeypatch.setattr("app.worker.queue.request_cancel", fake_request_cancel)
+        monkeypatch.setattr("app.worker.queue.publish_event", fake_publish)
         task = TranslationTask(arxiv_id="1", target_language="ru", model_id="m", status="translating")
         db_session.add(task)
         await db_session.commit()
         response = await client.post(f"/api/translations/{task.id}/cancel")
-        assert response.json()["status"] == "cancelling"
+        data = response.json()
+        assert data["status"] == "cancelled"
+        await db_session.refresh(task)
+        assert task.status == "cancelled"
 
     async def test_cancel_terminal_409(self, client, db_session) -> None:
         task = TranslationTask(arxiv_id="1", target_language="ru", model_id="m", status="completed")
@@ -636,6 +651,24 @@ class TestWorkerHandler:
         assert finished.status == "failed"
         assert "budget blown" in (finished.status_message or "")
 
+    async def test_provider_error_fails_with_user_message(
+        self, db_session, handler_env, monkeypatch
+    ) -> None:
+        from app.translation.providers.base import ProviderError
+
+        registry = make_registry()
+        monkeypatch.setattr(
+            "app.translation.providers.registry.get_registry", lambda: registry
+        )
+        handler_env["error"] = ProviderError(
+            "Provider returned 429: quota exceeded",
+            user_message="Translation provider returned an error (429)",
+        )
+        task = TranslationTask(arxiv_id="1", target_language="ru", model_id="prov/m1", status="queued")
+        finished = await self._run_handler(db_session, task)
+        assert finished.status == "failed"
+        assert finished.status_message == "Translation provider returned an error (429)"
+
     async def test_cancelled_flag_cancels(self, db_session, handler_env, monkeypatch) -> None:
         async def cancelled(task_id: str) -> bool:
             return True
@@ -665,3 +698,50 @@ class TestWorkerHandler:
         assert finished.status == "failed"
         assert "ghost" in (finished.status_message or "")
         assert handler_env["run_calls"] == []
+
+
+class TestStatusGuard:
+    async def test_terminal_status_not_resurrected(self, db_session, monkeypatch) -> None:
+        from app.worker.task_state import update_status
+
+        async def fake_publish(task_id: str, event: dict) -> None:
+            return None
+
+        monkeypatch.setattr("app.worker.queue.publish_event", fake_publish)
+        task = TranslationTask(arxiv_id="1", target_language="ru", model_id="m", status="completed")
+        db_session.add(task)
+        await db_session.commit()
+
+        await update_status(
+            db_session, task.id, "translating",
+            status_message="late worker update", progress_percent=70,
+        )
+        await db_session.refresh(task)
+        assert task.status == "completed"
+
+    async def test_terminal_guard_survives_stale_session_object(
+        self, db_session, monkeypatch
+    ) -> None:
+        from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+        from app.worker.task_state import update_status
+
+        async def fake_publish(task_id: str, event: dict) -> None:
+            return None
+
+        monkeypatch.setattr("app.worker.queue.publish_event", fake_publish)
+        task = TranslationTask(arxiv_id="1", target_language="ru", model_id="m", status="translating")
+        db_session.add(task)
+        await db_session.commit()
+
+        # Another process marks the task terminal while this session holds
+        # a stale identity-mapped object with the old status.
+        maker = async_sessionmaker(db_session.bind, class_=AsyncSession, expire_on_commit=False)
+        async with maker() as other:
+            other_task = await other.get(TranslationTask, task.id)
+            other_task.status = "cancelled"
+            await other.commit()
+
+        await update_status(db_session, task.id, "completed", status_message="late finish")
+        await db_session.refresh(task)
+        assert task.status == "cancelled"
