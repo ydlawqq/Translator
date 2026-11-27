@@ -56,7 +56,8 @@ export function PaperDetailsPanel({ paper, onTranslate }: PaperDetailsPanelProps
   const relevance = formatRelevance(paper.relevance_score);
 
   return (
-    <div className="flex flex-col gap-5 px-5 py-5">
+    <div className="flex h-full flex-col">
+      <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-5 py-5">
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
         {paper.primary_category && (
           <Badge variant="secondary" className="font-mono text-[11px]">
@@ -125,7 +126,9 @@ export function PaperDetailsPanel({ paper, onTranslate }: PaperDetailsPanelProps
         </div>
       )}
 
-      <div className="mt-auto flex flex-col gap-2 pt-2">
+      </div>
+
+      <div className="flex shrink-0 flex-col gap-2 border-t px-5 py-4">
         <Button onClick={onTranslate} size="lg">
           <Languages data-icon="inline-start" />
           Перевести
