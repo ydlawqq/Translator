@@ -6,7 +6,8 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
-# LaTeX toolchain (no shell-escape is enforced at compile time), fonts incl. Cyrillic
+# LaTeX toolchain (no shell-escape is enforced at compile time), fonts incl. Cyrillic.
+# Pango libs are required by WeasyPrint (PDF-mode output).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         texlive-latex-base \
         texlive-latex-recommended \
@@ -20,6 +21,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         texlive-science \
         latexmk \
         cm-super \
+        libpango-1.0-0 \
+        libpangocairo-1.0-0 \
+        libpangoft2-1.0-0 \
         curl \
     && rm -rf /var/lib/apt/lists/*
 
