@@ -6,6 +6,9 @@ const nextConfig: NextConfig = {
   output: "standalone",
   cacheComponents: true,
   partialPrefetching: true,
+  // The built-in compressor buffers proxied SSE responses until completion,
+  // killing token streaming; compression belongs on an outer reverse-proxy.
+  compress: false,
   turbopack: {
     rules: {
       "*.css": {
