@@ -30,6 +30,7 @@ import {
   consumeSSEStream,
   type AgentDeltaEvent,
   type AgentErrorEvent,
+  type AgentReasoningEvent,
   type AgentResultsEvent,
   type AgentSessionEvent,
   type AgentToolEvent,
@@ -52,6 +53,7 @@ type ChatMessage =
       kind: "assistant";
       id: string;
       content: string;
+      reasoning: string;
       tools: ToolStatus[];
       papers: Paper[];
       error: AgentErrorEvent | null;
@@ -138,6 +140,21 @@ export function ChatPanel({
   const [input, setInput] = useState("");
   const [streamingId, setStreamingId] = useState<string | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [fast, setFast] = useState(false);
+  const fastRef = useRef(false);
+  useEffect(() => {
+    const stored = localStorage.getItem("agentFast") === "1";
+    setFast(stored);
+    fastRef.current = stored;
+  }, []);
+  const toggleFast = useCallback(() => {
+    setFast((prev) => {
+      const next = !prev;
+      fastRef.current = next;
+      localStorage.setItem("agentFast", next ? "1" : "0");
+      return next;
+    });
+  }, []);
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const abortRef = useRef<AbortController | null>(null);
@@ -180,6 +197,7 @@ export function ChatPanel({
                   kind: "assistant" as const,
                   id: m.id,
                   content: m.content,
+                  reasoning: "",
                   tools: [],
                   papers: [],
                   error: null,
@@ -275,6 +293,7 @@ export function ChatPanel({
           kind: "assistant",
           id: assistantId,
           content: "",
+          reasoning: "",
           tools: [],
           papers: [],
           error: null,
@@ -286,9 +305,31 @@ export function ChatPanel({
       const controller = new AbortController();
       abortRef.current = controller;
 
+      // Deltas arrive in network bursts; painting every token re-renders the
+      // whole markdown tree, so text is buffered and flushed at a fixed rate.
+      let pendingText = "";
+      let pendingReasoning = "";
+      const flushBuffered = () => {
+        if (!pendingText && !pendingReasoning) return;
+        const addText = pendingText;
+        const addReasoning = pendingReasoning;
+        pendingText = "";
+        pendingReasoning = "";
+        updateAssistant(assistantId, (m) => ({
+          ...m,
+          content: addText ? m.content + addText : m.content,
+          reasoning: addReasoning ? m.reasoning + addReasoning : m.reasoning,
+        }));
+      };
+      const flushTimer = window.setInterval(flushBuffered, 100);
+
       try {
         const response = await api.agentChat(
-          { session_id: sessionRef.current.id, message: text },
+          {
+            session_id: sessionRef.current.id,
+            message: text,
+            fast: fastRef.current,
+          },
           controller.signal
         );
         await consumeSSEStream(
@@ -308,13 +349,14 @@ export function ChatPanel({
                 if (d?.session_id) onSessionChanged(d.session_id, d.title ?? null);
                 break;
               }
+              case "reasoning": {
+                const d = data as AgentReasoningEvent;
+                if (d?.content) pendingReasoning += d.content;
+                break;
+              }
               case "delta": {
                 const d = data as AgentDeltaEvent;
-                if (d?.content)
-                  updateAssistant(assistantId, (m) => ({
-                    ...m,
-                    content: m.content + d.content,
-                  }));
+                if (d?.content) pendingText += d.content;
                 break;
               }
               case "tool": {
@@ -386,6 +428,8 @@ export function ChatPanel({
           updateAssistant(assistantId, (m) => ({ ...m, interrupted: true }));
         }
       } finally {
+        window.clearInterval(flushTimer);
+        flushBuffered();
         abortRef.current = null;
         setStreamingId(null);
         onSessionsRefresh();
@@ -507,9 +551,23 @@ export function ChatPanel({
               </Button>
             )}
           </div>
-          <p className="mt-1.5 text-[11px] text-muted-foreground">
-            Enter — отправить, Shift+Enter — новая строка
-          </p>
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <p className="text-[11px] text-muted-foreground">
+              Enter — отправить, Shift+Enter — новая строка
+            </p>
+            <label
+              className="flex cursor-pointer select-none items-center gap-1.5 text-[11px] text-muted-foreground"
+              title="Без фазы размышлений модели — текст начинается почти сразу"
+            >
+              <input
+                type="checkbox"
+                checked={fast}
+                onChange={toggleFast}
+                className="size-3.5 accent-foreground/70"
+              />
+              Быстрый ответ
+            </label>
+          </div>
         </form>
       </div>
     </div>
@@ -567,6 +625,7 @@ function AssistantMessageView({
 }) {
   const hasBody =
     message.content.length > 0 ||
+    message.reasoning.length > 0 ||
     message.tools.length > 0 ||
     message.papers.length > 0 ||
     message.error ||
@@ -583,6 +642,13 @@ function AssistantMessageView({
 
   return (
     <div className="flex flex-col gap-3">
+      {message.reasoning && (
+        <ReasoningBlock
+          text={message.reasoning}
+          streaming={streaming && message.content.length === 0}
+        />
+      )}
+
       {message.tools.length > 0 && (
         <div className="flex flex-col gap-1.5">
           {message.tools.map((t, i) => (
@@ -626,6 +692,33 @@ function AssistantMessageView({
         <p className="text-xs text-muted-foreground italic">Остановлено пользователем</p>
       )}
     </div>
+  );
+}
+
+function ReasoningBlock({
+  text,
+  streaming,
+}: {
+  text: string;
+  streaming: boolean;
+}) {
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? streaming;
+
+  return (
+    <details
+      open={open}
+      onToggle={(e) => setUserOpen(e.currentTarget.open)}
+      className="rounded-lg border border-border/70 bg-muted/40"
+    >
+      <summary className="flex cursor-pointer select-none items-center gap-1.5 px-3 py-1.5 text-xs text-muted-foreground">
+        {streaming && <Loader2 className="size-3 shrink-0 animate-spin" />}
+        <span>Размышления агента</span>
+      </summary>
+      <p className="max-h-64 overflow-y-auto px-3 pb-2.5 text-xs leading-relaxed whitespace-pre-wrap break-words text-muted-foreground/90">
+        {text}
+      </p>
+    </details>
   );
 }
 

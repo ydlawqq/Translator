@@ -1,5 +1,5 @@
 /**
- * Typed API client for the Transtalor backend.
+ * Typed API client for the Translator backend.
  * Mirrors docs/API_CONTRACTS.md and backend/app/schemas/*.py exactly.
  * All paths are relative — Next.js rewrites proxy /api/* to the backend.
  */
@@ -65,6 +65,8 @@ export interface HealthResponse {
 export interface AgentChatRequest {
   session_id: string | null;
   message: string;
+  /** true = disable the provider thinking phase where supported (faster first token). */
+  fast?: boolean;
 }
 
 export type AgentRole = "user" | "assistant" | "tool";
@@ -244,6 +246,11 @@ export interface AgentSessionEvent {
 }
 
 export interface AgentDeltaEvent {
+  content: string;
+}
+
+/** Ephemeral thinking tokens (GLM-style reasoning); not stored in history. */
+export interface AgentReasoningEvent {
   content: string;
 }
 
