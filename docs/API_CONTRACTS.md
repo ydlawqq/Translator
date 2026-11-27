@@ -119,8 +119,8 @@ Body (`TranslationCreateRequest`):
 Событие `status`: `data: {task_id,status,progress_percent,status_message}` при каждом изменении статуса/прогресса.
 События `done` (терминальный статус достигнут) и `error` — стрим завершается. Первое событие — текущий снапшот статуса.
 
-### POST /api/translations/{task_id}/cancel → 200 `{"task_id":"...","status":"cancelled|cancelling","detail":null}`
-Задача в очереди отменяется сразу; активная — кооперативно между блоками.
+### POST /api/translations/{task_id}/cancel → 200 `{"task_id":"...","status":"cancelled","detail":null}`
+Отмена немедленная: статус `cancelled` фиксируется в БД в момент запроса (UI переключается сразу), worker прекращает обработку в пределах ~0.2 c (активный LLM-вызов прерывается). 409, если задача уже в терминальном статусе. Задачи, осиротевшие после рестарта/падения worker, помечаются `failed` («Interrupted by worker restart; please retry») при следующем старте worker.
 
 ### POST /api/translations/{task_id}/retry → 202 `{"task_id":"<new_task_id>","status":"queued","detail":null}`
 Создаёт НОВУЮ задачу с теми же параметрами (старая остаётся в истории).
