@@ -136,8 +136,9 @@ class OpenAICompatibleClient:
         tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.2,
         max_tokens: int | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Yield stream events: {"type": "delta", "content": str} | {"type": "tool_calls", ...} | {"type": "done", ...}"""
+        """Yield stream events: {"type": "delta"|"reasoning", "content": str} | {"type": "tool_calls", ...} | {"type": "done", ...}"""
         payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,
@@ -150,6 +151,8 @@ class OpenAICompatibleClient:
             payload["tool_choice"] = "auto"
         if max_tokens:
             payload["max_tokens"] = max_tokens
+        if extra:
+            payload.update(extra)
 
         accumulated_content: list[str] = []
         tool_calls_acc: dict[int, dict[str, str]] = {}
@@ -175,6 +178,8 @@ class OpenAICompatibleClient:
                     usage.update(event.get("usage") or {})
                     for choice in event.get("choices", []):
                         delta = choice.get("delta") or {}
+                        if delta.get("reasoning"):
+                            yield {"type": "reasoning", "content": delta["reasoning"]}
                         if delta.get("content"):
                             accumulated_content.append(delta["content"])
                             yield {"type": "delta", "content": delta["content"]}
