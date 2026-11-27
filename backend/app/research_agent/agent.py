@@ -33,7 +33,7 @@ from app.schemas.agent import AgentChatRequest
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
-    "Ты — научный исследовательский ассистент платформы Transtalor. "
+    "Ты — научный исследовательский ассистент платформы Translator. "
     "Ты понимаешь естественно-языковые запросы, извлекаешь поисковый интент, "
     "формируешь запросы к arXiv, ранжируешь результаты и кратко объясняешь, "
     "почему они релевантны.\n"
@@ -118,10 +118,20 @@ async def run_agent_chat(
                 content_parts: list[str] = []
                 pending_calls: list[ToolCall] | None = None
                 allow_tools = tool_calls_used < settings.research_agent_max_tool_calls
-                async for event in llm.chat_stream(messages, tools=TOOL_SCHEMAS if allow_tools else None):
+                # Vendor-specific flag; OpenAI-style providers ignore unknown fields.
+                extra = (
+                    {"thinking": {"type": "disabled"}} if request.fast else None
+                )
+                async for event in llm.chat_stream(
+                    messages,
+                    tools=TOOL_SCHEMAS if allow_tools else None,
+                    extra=extra,
+                ):
                     if event["type"] == "delta":
                         content_parts.append(event["content"])
                         yield {"event": "delta", "data": {"content": event["content"]}}
+                    elif event["type"] == "reasoning":
+                        yield {"event": "reasoning", "data": {"content": event["content"]}}
                     elif event["type"] == "tool_calls":
                         pending_calls = event["tool_calls"]
 

@@ -41,8 +41,10 @@ class ScriptedLLM:
         self.scripts = list(scripts)
         self.calls: list[dict] = []
 
-    async def chat_stream(self, messages, tools=None, temperature=0.2, max_tokens=None):
-        self.calls.append({"messages": [dict(m) for m in messages], "tools": tools})
+    async def chat_stream(self, messages, tools=None, temperature=0.2, max_tokens=None, extra=None):
+        self.calls.append(
+            {"messages": [dict(m) for m in messages], "tools": tools, "extra": extra}
+        )
         for item in self.scripts.pop(0):
             if isinstance(item, Exception):
                 raise item
@@ -166,6 +168,99 @@ async def test_agent_chat_full_flow(db_session: AsyncSession, monkeypatch, confi
     assert session.title.startswith("Найди статьи")
 
 
+async def test_reasoning_events_streamed_but_not_persisted(
+    db_session: AsyncSession, monkeypatch, configured
+) -> None:
+    papers = [make_paper(1)]
+    fake_client = FakeArxivClient(papers)
+    monkeypatch.setattr(arxiv_interfaces, "get_arxiv_client", lambda: fake_client)
+    llm = ScriptedLLM(
+        [
+            [
+                {"type": "reasoning", "content": "Пользователь ищет статьи"},
+                {"type": "reasoning", "content": " про агентов. Вызову поиск."},
+                {"type": "tool_calls", "tool_calls": [search_tool_call("LLM agents")]},
+                {"type": "done", "finish_reason": "tool_calls", "usage": {}},
+            ],
+            [
+                {"type": "reasoning", "content": "Формулирую ответ."},
+                {"type": "delta", "content": "Нашёл 1 статью"},
+                {"type": "done", "finish_reason": "stop", "usage": {}},
+            ],
+        ]
+    )
+    monkeypatch.setattr(agent_module, "build_llm_client", lambda: llm)
+    session = SearchSession()
+    db_session.add(session)
+    await db_session.flush()
+
+    events = [
+        event
+        async for event in run_agent_chat(
+            session, db_session, AgentChatRequest(session_id=session.id, message="Найди статьи про LLM")
+        )
+    ]
+
+    reasoning = [event for event in events if event["event"] == "reasoning"]
+    assert "".join(event["data"]["content"] for event in reasoning) == (
+        "Пользователь ищет статьи про агентов. Вызову поиск.Формулирую ответ."
+    )
+    first_delta_index = next(
+        i for i, event in enumerate(events) if event["event"] == "delta"
+    )
+    last_reasoning_before_text = max(
+        i
+        for i, event in enumerate(events[:first_delta_index])
+        if event["event"] == "reasoning"
+    )
+    assert last_reasoning_before_text < first_delta_index
+
+    stored = (await db_session.execute(select(AgentMessage))).scalars().all()
+    assert all("Пользователь ищет" not in (m.content or "") for m in stored)
+
+
+async def test_fast_mode_sends_thinking_disabled(
+    db_session: AsyncSession, monkeypatch, configured
+) -> None:
+    monkeypatch.setattr(arxiv_interfaces, "get_arxiv_client", lambda: FakeArxivClient([make_paper(1)]))
+    llm = ScriptedLLM(
+        [
+            [{"type": "delta", "content": "Готово"}, {"type": "done", "finish_reason": "stop", "usage": {}}],
+        ]
+    )
+    monkeypatch.setattr(agent_module, "build_llm_client", lambda: llm)
+    session = SearchSession()
+    db_session.add(session)
+    await db_session.flush()
+
+    request = AgentChatRequest(session_id=session.id, message="Найди статьи", fast=True)
+    async for _event in run_agent_chat(session, db_session, request):
+        pass
+
+    assert llm.calls[0]["extra"] == {"thinking": {"type": "disabled"}}
+
+
+async def test_default_mode_sends_no_extra(
+    db_session: AsyncSession, monkeypatch, configured
+) -> None:
+    monkeypatch.setattr(arxiv_interfaces, "get_arxiv_client", lambda: FakeArxivClient([make_paper(1)]))
+    llm = ScriptedLLM(
+        [
+            [{"type": "delta", "content": "Готово"}, {"type": "done", "finish_reason": "stop", "usage": {}}],
+        ]
+    )
+    monkeypatch.setattr(agent_module, "build_llm_client", lambda: llm)
+    session = SearchSession()
+    db_session.add(session)
+    await db_session.flush()
+
+    request = AgentChatRequest(session_id=session.id, message="Найди статьи")
+    async for _event in run_agent_chat(session, db_session, request):
+        pass
+
+    assert llm.calls[0]["extra"] is None
+
+
 async def test_agent_not_configured(db_session: AsyncSession, monkeypatch) -> None:
     settings = get_settings()
     monkeypatch.setattr(settings, "research_llm_model", "")
@@ -220,8 +315,8 @@ async def test_agent_timeout(db_session: AsyncSession, monkeypatch, configured) 
     monkeypatch.setattr(configured, "research_agent_timeout", 0.05)
 
     class SlowLLM(ScriptedLLM):
-        async def chat_stream(self, messages, tools=None, temperature=0.2, max_tokens=None):
-            self.calls.append({"messages": messages, "tools": tools})
+        async def chat_stream(self, messages, tools=None, temperature=0.2, max_tokens=None, extra=None):
+            self.calls.append({"messages": messages, "tools": tools, "extra": extra})
             await asyncio.sleep(0.3)
             yield {"type": "delta", "content": "too late"}
             yield {"type": "done", "finish_reason": "stop", "usage": {}}

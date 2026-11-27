@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 class AgentChatRequest(BaseModel):
     session_id: str | None = None  # None -> new session
     message: str = Field(min_length=1, max_length=4000)
+    fast: bool = False  # disable thinking phase where the provider supports it
 
 
 class AgentMessage(BaseModel):

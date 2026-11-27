@@ -1,4 +1,4 @@
-# Transtalor API Contracts (v1)
+# Translator API Contracts (v1)
 
 Единый источник правды для frontend и backend. Pydantic-схемы: `backend/app/schemas/`.
 Любое изменение контракта согласовывается с главным агентом.
@@ -24,7 +24,7 @@ data: <json>
 
 ### GET /api/health → `HealthResponse`
 ```json
-{"status":"ok","app":"Transtalor","version":"0.1.0","research_agent_configured":false,"translation_providers":["openai"],"database":true}
+{"status":"ok","app":"Translator","version":"0.1.0","research_agent_configured":false,"translation_providers":["openai"],"database":true}
 ```
 
 ---
@@ -59,10 +59,11 @@ Body (`SearchRequest`):
 ## Research Agent (чат, SSE)
 
 ### POST /api/agent/chat  (Accept: text/event-stream)
-Body (`AgentChatRequest`): `{"session_id": "<uuid>|null", "message": "Найди статьи про LLM"}`
+Body (`AgentChatRequest`): `{"session_id": "<uuid>|null", "message": "Найди статьи про LLM", "fast": false}` — `fast: true` отключает фазу размышлений thinking-моделей (`thinking: {type: disabled}`), где провайдер её поддерживает.
 
 SSE-события (по порядку):
 - `event: session` `data: {"session_id":"...","title":"..."}` — первым событием (новая или существующая сессия).
+- `event: reasoning` `data: {"content":"фрагмент размышлений"}` — стриминг reasoning-токенов thinking-моделей (GLM и т.п.); эфемерные, в историю сессии не сохраняются (UI: раскрываемый блок «Размышления», автосворачивается при появлении текста).
 - `event: delta` `data: {"content":"фрагмент текста"}` — стриминг текста ассистента.
 - `event: tool` `data: {"tool":"search_arxiv","status":"running|done","detail":"..."}` — статус инструмента.
 - `event: results` `data: {"papers":[PaperSchema],"query":"...","total":N}` — найденные статьи (рендерить карточки).
