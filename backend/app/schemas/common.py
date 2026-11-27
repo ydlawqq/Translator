@@ -44,7 +44,7 @@ class ErrorResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str = "ok"
-    app: str = "Transtalor"
+    app: str = "Translator"
     version: str = "0.1.0"
     research_agent_configured: bool = False
     translation_providers: list[str] = []

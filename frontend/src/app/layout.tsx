@@ -14,7 +14,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Transtalor — AI Research Workspace",
+  title: "Translator — AI Research Workspace",
   description: "Поиск, просмотр и перевод научных публикаций с arXiv.org",
 };
 

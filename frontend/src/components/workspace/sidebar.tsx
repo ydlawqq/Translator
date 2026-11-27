@@ -67,7 +67,7 @@ export function Sidebar({
         </div>
         <div className="min-w-0 flex-1">
           <p className="text-sm leading-tight font-semibold tracking-tight">
-            Transtalor
+            Translator
           </p>
           <p className="text-[11px] leading-tight text-muted-foreground">
             AI Research Workspace

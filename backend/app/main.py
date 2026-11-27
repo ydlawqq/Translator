@@ -1,4 +1,4 @@
-"""Transtalor backend — FastAPI application entry point.
+"""Translator backend — FastAPI application entry point.
 
 Two independent AI circuits (instruction.md section 4):
 - Research Agent (app/research_agent) — chat, arXiv search, own LLM config

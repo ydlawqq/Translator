@@ -54,7 +54,7 @@ class Settings(BaseSettings):
 
     # Application
     app_env: str = "development"
-    app_name: str = "Transtalor"
+    app_name: str = "Translator"
     app_port: int = 8000
     frontend_url: str = "http://localhost:3000"
     backend_url: str = "http://localhost:8000"

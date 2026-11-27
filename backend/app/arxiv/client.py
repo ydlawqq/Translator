@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 API_URL = "http://export.arxiv.org/api/query"
 PDF_URL = "https://arxiv.org/pdf/{arxiv_id}"
 EPRINT_URL = "https://arxiv.org/e-print/{arxiv_id}"
-USER_AGENT = "Transtalor/0.1 (research tool)"
+USER_AGENT = "Translator/0.1 (research tool)"
 
 # New style (2401.12345, optional v2) or old style (hep-th/9901001, math.GT/0309136).
 ARXIV_ID_RE = re.compile(

@@ -1,4 +1,4 @@
-<h1 align="center">Transtalor</h1>
+<h1 align="center">Translator</h1>
 
 <p align="center">
   <b>AI Research Workspace</b><br>
@@ -131,8 +131,8 @@
 ## Быстрый старт
 
 ```bash
-git clone https://github.com/ydlawqq/Transtalor.git
-cd Transtalor
+git clone https://github.com/ydlawqq/Translator.git
+cd Translator
 
 cp .env.example .env    # заполните ключи обоих контуров (см. ниже)
 
@@ -251,7 +251,7 @@ npm run build
 ## Структура проекта
 
 ```
-Transtalor/
+Translator/
 ├── backend/            # FastAPI: API, Research Agent, Translation Engine, worker
 │   ├── app/
 │   │   ├── api/        # маршруты (search, papers, agent, translation, history, settings)

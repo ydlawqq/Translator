@@ -37,7 +37,7 @@ def render_pdf(blocks: list[dict[str, Any]], title: str, language: str) -> bytes
         "<html lang=\"" + html.escape(language) + "\"><head><meta charset=\"utf-8\">",
         "<style>", _CSS, "</style></head><body>",
         "<h1 class=\"document-title\">", html.escape(title), "</h1>",
-        "<p class=\"meta\">", html.escape("Transtalor translation · " + language), "</p>",
+        "<p class=\"meta\">", html.escape("Translator translation · " + language), "</p>",
     ]
     for block in blocks:
         text = html.escape(str(block.get("text", "")))
