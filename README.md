@@ -27,7 +27,7 @@
 
 ## Обзор интерфейса
 
-Шесть экранов — весь путь «от вопроса до готового PDF».
+Семь экранов — весь путь «от вопроса до готового PDF» и сравнение результата с оригиналом.
 
 ### 1 · Workspace — с чего всё начинается
 
@@ -84,6 +84,22 @@
 <p align="center">
   <img src="docs/screenshots/06-translation-completed.png" alt="Завершённый перевод с кнопкой скачивания PDF" width="820">
 </p>
+
+### 7 · Оригинал и LaTeX-перевод — рядом
+
+Статья с LaTeX-исходниками переводится с полным сохранением вёрстки: иллюстрации, формулы
+и структура документа переносятся в новый PDF (пример — DataForgeVLA, arXiv 2611.34287):
+
+<table>
+  <tr>
+    <th align="center">Оригинал (arXiv)</th>
+    <th align="center">Перевод — LaTeX-режим</th>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/07-original-paper.png" alt="Первая страница оригинальной статьи" width="420"></td>
+    <td align="center"><img src="docs/screenshots/08-translated-latex.png" alt="Первая страница переведённой статьи: текст на русском, формулы и рисунки сохранены" width="420"></td>
+  </tr>
+</table>
 
 ---
 

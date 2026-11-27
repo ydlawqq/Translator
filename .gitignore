@@ -33,3 +33,5 @@ data/
 # Local agent tooling
 .omo/
 .agent-cache/
+
+instruction.md
