@@ -29,9 +29,15 @@ class LLMConnectionError(LLMError):
 
 
 class LLMResponseError(LLMError):
-    def __init__(self, message: str, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after = retry_after  # numeric Retry-After seconds from a 429; None if absent/unparseable
 
 
 class LLMNotConfiguredError(LLMError):
@@ -65,6 +71,18 @@ class LLMConfig:
             raise LLMNotConfiguredError(
                 "LLM is not configured: api_key, base_url and model are required"
             )
+
+
+def _retry_after_seconds(resp: httpx.Response) -> float | None:
+    """Numeric Retry-After header in seconds, or None (date form unsupported)."""
+    raw = resp.headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        seconds = float(raw.strip())
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
 
 
 class OpenAICompatibleClient:
@@ -126,7 +144,9 @@ class OpenAICompatibleClient:
         if resp.status_code >= 400:
             detail = resp.text[:500]
             raise LLMResponseError(
-                f"Provider returned {resp.status_code}: {detail}", resp.status_code
+                f"Provider returned {resp.status_code}: {detail}",
+                resp.status_code,
+                _retry_after_seconds(resp) if resp.status_code == 429 else None,
             )
         return self._parse_completion(resp.json())
 

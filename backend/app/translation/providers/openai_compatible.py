@@ -9,14 +9,18 @@ with the Research Agent circuit (instruction.md section 4.3).
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
+from typing import NoReturn
 
 from app.core.config import TranslationProviderConfig, get_settings
 from app.llm.openai_compat import (
     LLMConnectionError,
+    LLMError,
     LLMNotConfiguredError,
     LLMResponseError,
     OpenAICompatibleClient,
@@ -24,6 +28,7 @@ from app.llm.openai_compat import (
 from app.schemas.translation import ModelInfo, PricingInfo
 from app.translation.providers.base import (
     COMPOSITE_SEP,
+    ProviderCompletion,
     ProviderError,
     TranslationModelProvider,
     split_model_id,
@@ -32,6 +37,11 @@ from app.translation.providers.base import (
 logger = logging.getLogger(__name__)
 
 _MODEL_CACHE_TTL = 60.0  # seconds, in-process; avoids hammering GET /models
+
+# Transient-failure retry schedule: 3 attempts total, 429/5xx/connection only.
+RETRY_BACKOFF_SECONDS = (1.0, 2.0)
+MAX_COMPLETION_ATTEMPTS = 1 + len(RETRY_BACKOFF_SECONDS)
+RETRY_AFTER_CAP_SECONDS = 30.0
 
 # Keys some OpenAI-compatible servers use for the context window in /models payloads.
 _CONTEXT_KEYS = ("context_length", "context_window", "max_context_length", "max_model_len")
@@ -96,13 +106,19 @@ def _short_name(model_id: str) -> str:
 class OpenAICompatibleProvider(TranslationModelProvider):
     """Provider for any OpenAI-compatible endpoint, driven purely by config."""
 
-    def __init__(self, config: TranslationProviderConfig, *, timeout: float | None = None) -> None:
+    def __init__(
+        self,
+        config: TranslationProviderConfig,
+        *,
+        timeout: float | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self.config = config
         self.provider_id = config.id
         self._timeout = timeout if timeout is not None else get_settings().llm_timeout
+        self._sleep = sleep
         self._models_cache: list[ModelInfo] | None = None
         self._models_cached_at: float = 0.0
-        self._last_usage: dict[str, int] = {}
 
     # -- client ---------------------------------------------------------
 
@@ -214,52 +230,74 @@ class OpenAICompatibleProvider(TranslationModelProvider):
         target_language: str,
         model_id: str,
         context: str = "",
-    ) -> str:
+    ) -> ProviderCompletion:
         _, model = split_model_id(model_id)
         self._validate_config()
         system = build_translation_system_prompt(target_language, context)
         return await self._complete(system, text, model)
 
-    async def complete(self, system: str, user: str, model_id: str) -> str:
+    async def complete(self, system: str, user: str, model_id: str) -> ProviderCompletion:
         """Generic single completion (used by the engine for glossary extraction)."""
         _, model = split_model_id(model_id)
         self._validate_config()
         return await self._complete(system, user, model)
 
-    async def _complete(self, system: str, user: str, model: str) -> str:
+    def _transient_retry_delay(self, attempt: int, exc: LLMError) -> float | None:
+        """Seconds to wait before retrying `exc` after `attempt` (1-based), or
+        None when the error is not transient or attempts are exhausted."""
+        if isinstance(exc, LLMResponseError):
+            status = exc.status_code or 0
+            if status != 429 and status < 500:
+                return None
+        if attempt > len(RETRY_BACKOFF_SECONDS):
+            return None
+        if isinstance(exc, LLMResponseError) and exc.retry_after is not None:
+            return min(exc.retry_after, RETRY_AFTER_CAP_SECONDS)
+        return RETRY_BACKOFF_SECONDS[attempt - 1]
+
+    async def _complete(self, system: str, user: str, model: str) -> ProviderCompletion:
         messages = [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ]
-        try:
-            async with self._client(model) as client:
-                response = await client.chat(
-                    messages, temperature=0.2, extra=self.config.extra_body or None
+        for attempt in range(1, MAX_COMPLETION_ATTEMPTS + 1):
+            try:
+                async with self._client(model) as client:
+                    response = await client.chat(
+                        messages, temperature=0.2, extra=self.config.extra_body or None
+                    )
+            except LLMNotConfiguredError as exc:
+                raise ProviderError(str(exc), user_message="Translation provider is not configured") from exc
+            except (LLMConnectionError, LLMResponseError) as exc:
+                delay = self._transient_retry_delay(attempt, exc)
+                if delay is None:
+                    self._raise_mapped(exc)
+                logger.warning(
+                    "Provider %s: attempt %d failed (%s); retrying in %.1fs",
+                    self.provider_id, attempt, exc, delay,
                 )
-        except LLMNotConfiguredError as exc:
-            raise ProviderError(str(exc), user_message="Translation provider is not configured") from exc
-        except LLMConnectionError as exc:
+                await self._sleep(delay)
+                continue
+            content = _strip_code_fences(response.content).strip()
+            if not content:
+                raise ProviderError(
+                    "Provider returned an empty completion",
+                    user_message="Translation provider returned an empty response",
+                )
+            return ProviderCompletion(text=content, usage=dict(response.usage))
+        raise AssertionError("unreachable: last attempt always raises inside the loop")
+
+    def _raise_mapped(self, exc: LLMError) -> NoReturn:
+        """Map a non-retryable (or exhausted) LLM error to ProviderError."""
+        if isinstance(exc, LLMConnectionError):
             logger.warning("Provider %s connection error: %s", self.provider_id, exc)
             raise ProviderError(
                 str(exc), user_message="Could not reach the translation provider"
             ) from exc
-        except LLMResponseError as exc:
-            logger.warning("Provider %s response error: %s", self.provider_id, exc)
-            raise ProviderError(
-                str(exc), user_message=f"Translation provider returned an error ({exc.status_code})"
-            ) from exc
-        self._last_usage = dict(response.usage)
-        content = _strip_code_fences(response.content).strip()
-        if not content:
-            raise ProviderError(
-                "Provider returned an empty completion",
-                user_message="Translation provider returned an empty response",
-            )
-        return content
-
-    def consume_usage(self) -> dict[str, int]:
-        usage, self._last_usage = self._last_usage, {}
-        return usage
+        logger.warning("Provider %s response error: %s", self.provider_id, exc)
+        raise ProviderError(
+            str(exc), user_message=f"Translation provider returned an error ({exc.status_code})"
+        ) from exc
 
     # -- pricing -----------------------------------------------------------
 

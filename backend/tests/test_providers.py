@@ -10,6 +10,7 @@ from app.core.config import Settings, TranslationProviderConfig
 from app.llm.openai_compat import LLMConnectionError, LLMResponseError
 from app.schemas.translation import ModelInfo
 from app.translation.providers.base import (
+    ProviderCompletion,
     ProviderError,
     TranslationModelProvider,
     split_model_id,
@@ -21,6 +22,48 @@ from app.translation.providers.openai_compatible import (
     parse_glossary_json,
 )
 from app.translation.providers.registry import ProviderRegistry, reset_registry
+
+
+def _ok_response() -> Any:
+    from app.llm.openai_compat import LLMResponse
+
+    return LLMResponse(content="translated text", usage={"prompt_tokens": 11, "completion_tokens": 7})
+
+
+class _ScriptedClient:
+    """Fake client whose chat() plays a scripted outcome list (exceptions first)."""
+
+    def __init__(self, outcomes: list[Any]) -> None:
+        self.outcomes = list(outcomes)
+        self.attempts = 0
+
+    async def __aenter__(self) -> "_ScriptedClient":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        return None
+
+    async def chat(self, messages: list[dict], tools=None, temperature: float = 0.2, max_tokens=None, extra=None) -> Any:
+        self.attempts += 1
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def _retry_provider(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[Any]
+) -> tuple[OpenAICompatibleProvider, _ScriptedClient, list[float]]:
+    """Provider with a scripted client and a recording fake sleep (never real)."""
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    prov = OpenAICompatibleProvider(_config(), sleep=fake_sleep)
+    fake = _ScriptedClient(outcomes)
+    monkeypatch.setattr(prov, "_client", lambda model: fake)
+    return prov, fake, sleeps
 
 
 def _config(**overrides: Any) -> TranslationProviderConfig:
@@ -160,7 +203,7 @@ class TestTranslate:
         assert "GLOSSARY-CONTEXT" in system
 
         result = await prov.translate("hello", "Russian", "testprov/m-lite", "GLOSSARY-CONTEXT")
-        assert result == "translated text"
+        assert result.text == "translated text"
         call = fake.chat_calls[0]
         assert call["temperature"] == 0.2
         sent_system = call["messages"][0]["content"]
@@ -169,11 +212,11 @@ class TestTranslate:
         assert sent_user == "hello"
         assert fake.chat_calls[0]["messages"][1]["content"] != sent_system
 
-    async def test_usage_recorded(self, provider) -> None:
+    async def test_translate_returns_text_and_usage(self, provider) -> None:
         prov, _ = provider
-        await prov.translate("x", "Russian", "testprov/m-lite")
-        assert prov.consume_usage() == {"prompt_tokens": 11, "completion_tokens": 7}
-        assert prov.consume_usage() == {}  # reset after read
+        completion = await prov.translate("x", "Russian", "testprov/m-lite")
+        assert completion.text == "translated text"
+        assert completion.usage == {"prompt_tokens": 11, "completion_tokens": 7}
 
     async def test_unconfigured_raises(self) -> None:
         prov = OpenAICompatibleProvider(_config(api_key="", base_url=""))
@@ -181,41 +224,23 @@ class TestTranslate:
             await prov.translate("x", "ru", "testprov/m-lite")
         assert "not configured" in excinfo.value.user_message.lower()
 
-    async def test_connection_error_mapped(self, monkeypatch) -> None:
-        prov = OpenAICompatibleProvider(_config())
-
-        class FailClient:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return None
-
-            async def chat(self, *a, **kw):
-                raise LLMConnectionError("network down")
-
-        monkeypatch.setattr(prov, "_client", lambda model: FailClient())
+    async def test_connection_error_retried_then_mapped(self, monkeypatch) -> None:
+        prov, fake, sleeps = _retry_provider(
+            monkeypatch, [LLMConnectionError("network down")] * 3
+        )
         with pytest.raises(ProviderError) as excinfo:
             await prov.translate("x", "ru", "testprov/m-lite")
         assert "reach" in excinfo.value.user_message.lower()
+        assert fake.attempts == 3
+        assert sleeps == [1.0, 2.0]
 
-    async def test_http_error_mapped(self, monkeypatch) -> None:
-        prov = OpenAICompatibleProvider(_config())
-
-        class FailClient:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return None
-
-            async def chat(self, *a, **kw):
-                raise LLMResponseError("503 from upstream", 503)
-
-        monkeypatch.setattr(prov, "_client", lambda model: FailClient())
+    async def test_http_error_retried_then_mapped(self, monkeypatch) -> None:
+        prov, fake, sleeps = _retry_provider(monkeypatch, [LLMResponseError("503 from upstream", 503)] * 3)
         with pytest.raises(ProviderError) as excinfo:
             await prov.translate("x", "ru", "testprov/m-lite")
         assert "503" in excinfo.value.user_message
+        assert fake.attempts == 3
+        assert sleeps == [1.0, 2.0]
 
     async def test_empty_completion_raises(self, monkeypatch) -> None:
         from app.llm.openai_compat import LLMResponse
@@ -372,12 +397,100 @@ class TestAbcContract:
                 return False
 
             async def translate(self, text, target_language, model_id, context=""):
-                return text
+                return ProviderCompletion(text=text, usage={})
 
             def estimate_cost(self, input_tokens, output_tokens, model_id):
                 return None
 
         minimal = Minimal()
-        assert minimal.consume_usage() == {}
         assert isinstance(ModelInfo, type)  # schema import sanity
         reset_registry()  # no-op safety for global state
+
+
+class TestCompletionRetries:
+    async def test_429_then_success(self, monkeypatch) -> None:
+        prov, fake, sleeps = _retry_provider(
+            monkeypatch, [LLMResponseError("429: quota", 429), _ok_response()]
+        )
+        completion = await prov.translate("x", "ru", "testprov/m-lite")
+        assert completion.text == "translated text"
+        assert fake.attempts == 2
+        assert sleeps == [1.0]
+
+    async def test_500_then_success(self, monkeypatch) -> None:
+        prov, fake, sleeps = _retry_provider(
+            monkeypatch, [LLMResponseError("500: upstream", 500), _ok_response()]
+        )
+        completion = await prov.translate("x", "ru", "testprov/m-lite")
+        assert completion.text == "translated text"
+        assert fake.attempts == 2
+        assert sleeps == [1.0]
+
+    async def test_400_not_retried(self, monkeypatch) -> None:
+        prov, fake, sleeps = _retry_provider(monkeypatch, [LLMResponseError("400 bad request", 400)])
+        with pytest.raises(ProviderError) as excinfo:
+            await prov.translate("x", "ru", "testprov/m-lite")
+        assert "400" in excinfo.value.user_message
+        assert fake.attempts == 1
+        assert sleeps == []
+
+    async def test_connection_errors_then_success(self, monkeypatch) -> None:
+        prov, fake, sleeps = _retry_provider(
+            monkeypatch, [LLMConnectionError("boom"), LLMConnectionError("boom"), _ok_response()]
+        )
+        completion = await prov.translate("x", "ru", "testprov/m-lite")
+        assert completion.text == "translated text"
+        assert fake.attempts == 3
+        assert sleeps == [1.0, 2.0]
+
+    async def test_three_429s_exhaust_retries(self, monkeypatch) -> None:
+        prov, fake, sleeps = _retry_provider(
+            monkeypatch, [LLMResponseError("429: quota", 429)] * 3
+        )
+        with pytest.raises(ProviderError) as excinfo:
+            await prov.translate("x", "ru", "testprov/m-lite")
+        assert "429" in excinfo.value.user_message
+        assert fake.attempts == 3
+        assert sleeps == [1.0, 2.0]
+
+    async def test_429_honors_retry_after_header(self, monkeypatch) -> None:
+        import httpx
+
+        from app.llm.openai_compat import LLMConfig, OpenAICompatibleClient
+
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        prov = OpenAICompatibleProvider(_config(), sleep=fake_sleep)
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if len(requests) == 1:
+                return httpx.Response(429, headers={"Retry-After": "7"}, text="rate limited")
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "translated text"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 7},
+                },
+            )
+
+        def make_client(model: str) -> OpenAICompatibleClient:
+            # fresh client per attempt: _complete closes it on exiting the with-block
+            client = OpenAICompatibleClient(
+                LLMConfig(api_key="k", base_url="https://api.test/v1", model="m-lite")
+            )
+            client._client = httpx.AsyncClient(
+                transport=httpx.MockTransport(handler), base_url="https://api.test/v1"
+            )
+            return client
+
+        monkeypatch.setattr(prov, "_client", make_client)
+        completion = await prov.translate("x", "ru", "testprov/m-lite")
+        assert completion.text == "translated text"
+        assert completion.usage == {"prompt_tokens": 11, "completion_tokens": 7}
+        assert len(requests) == 2
+        assert sleeps == [7.0]

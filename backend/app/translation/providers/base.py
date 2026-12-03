@@ -6,10 +6,19 @@ TranslationModelProvider. Composite model ids are ALWAYS "<provider_id>/<model>"
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 from app.schemas.translation import ModelInfo
 
 COMPOSITE_SEP = "/"
+
+
+@dataclass
+class ProviderCompletion:
+    """One provider completion: result text plus THIS call's token usage."""
+
+    text: str
+    usage: dict[str, int]
 
 
 class ProviderError(Exception):
@@ -67,11 +76,12 @@ class TranslationModelProvider(ABC):
         target_language: str,
         model_id: str,
         context: str = "",
-    ) -> str:
+    ) -> ProviderCompletion:
         """Translate `text` into `target_language`.
 
         `context` carries engine-provided guidance (glossary, stricter retry
         instructions) that implementations embed into the system prompt.
+        Returns the translated text together with this call's token usage.
         Raises ProviderError on failure.
         """
 
@@ -80,11 +90,3 @@ class TranslationModelProvider(ABC):
         self, input_tokens: int, output_tokens: int, model_id: str
     ) -> float | None:
         """Cost in USD, or None when prices are unknown. Never invents numbers."""
-
-    def consume_usage(self) -> dict[str, int]:
-        """Token usage of the last translate()/complete() call, then reset.
-
-        Providers that track usage return {"prompt_tokens": int,
-        "completion_tokens": int}; the base default is an empty dict.
-        """
-        return {}
