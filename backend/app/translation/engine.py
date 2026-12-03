@@ -17,6 +17,7 @@ import logging
 import re
 import shutil
 import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -155,6 +156,10 @@ class TranslationEngine:
         self._usage = {"prompt_tokens": 0, "completion_tokens": 0}
         self._cost = 0.0
         self._cost_known = True
+        # Per-_translate_chunks-invocation LLM accounting, reset at each call.
+        self._llm_calls = 0
+        self._strict_retries = 0
+        self._llm_seconds = 0.0
 
     @property
     def storage(self) -> LocalStorage:
@@ -189,6 +194,7 @@ class TranslationEngine:
         keep_glossary = bool(settings.get("keep_glossary", True))
 
         # download ---------------------------------------------------------
+        stage_start = time.monotonic()
         await on_progress("downloading", 2, "Downloading document from arXiv")
         mode = "latex"
         pdf_bytes: bytes | None = None
@@ -197,8 +203,12 @@ class TranslationEngine:
             mode = "pdf"
             pdf_bytes = await self._fetch_pdf(arxiv_id)
         await task_state.check_cancelled(task_id)
+        logger.info(
+            "Task %s: stage downloading took %.1fs", task_id, time.monotonic() - stage_start
+        )
 
         # extract ----------------------------------------------------------
+        stage_start = time.monotonic()
         await on_progress("extracting", 10, "Extracting document contents")
         workdir = Path(tempfile.mkdtemp(prefix=f"transtalor-{task_id[:8]}-"))
         try:
@@ -217,8 +227,12 @@ class TranslationEngine:
                 source = main_tex.read_text(encoding="utf-8", errors="replace")
             else:
                 blocks = await asyncio.to_thread(extract_text, pdf_bytes)
+            logger.info(
+                "Task %s: stage extracting took %.1fs", task_id, time.monotonic() - stage_start
+            )
 
             # process ------------------------------------------------------
+            stage_start = time.monotonic()
             await on_progress("processing", 20, "Segmenting document")
             if mode == "latex":
                 segments = await asyncio.to_thread(segment_latex, source)
@@ -242,6 +256,11 @@ class TranslationEngine:
             glossary: dict[str, str] = {}
             if keep_glossary and glossary_text.strip():
                 glossary = await self._build_glossary(glossary_text, language, model_id)
+            logger.info(
+                "Task %s: stage processing took %.1fs", task_id, time.monotonic() - stage_start
+            )
+
+            stage_start = time.monotonic()
             translated_items: list[str | None] = [None] * len(items)
             await self._translate_chunks(
                 task_id=task_id,
@@ -254,8 +273,12 @@ class TranslationEngine:
                 budget_limit_usd=budget_limit_usd,
                 on_progress=on_progress,
             )
+            logger.info(
+                "Task %s: stage translating took %.1fs", task_id, time.monotonic() - stage_start
+            )
 
             # generate PDF --------------------------------------------------
+            stage_start = time.monotonic()
             await on_progress("generating_pdf", 85, "Generating translated document")
             status_note: str | None = None
             fallback_done = False
@@ -318,6 +341,9 @@ class TranslationEngine:
             # result ---------------------------------------------------------
             parts = ["translations", task_id, "translated.pdf"]
             await asyncio.to_thread(self.storage.write, parts, pdf_bytes)
+            logger.info(
+                "Task %s: stage generating_pdf took %.1fs", task_id, time.monotonic() - stage_start
+            )
             return TranslationRunResult(
                 file_path="/".join(parts),
                 file_size=len(pdf_bytes),
@@ -415,6 +441,11 @@ class TranslationEngine:
         stage: str = "translating",
     ) -> None:
         total = len(chunks)
+        cache_hits = 0
+        self._llm_calls = 0
+        self._strict_retries = 0
+        self._llm_seconds = 0.0
+        wall_start = time.monotonic()
         for index, chunk in enumerate(chunks):
             await task_state.check_cancelled(task_id)
             percent = 30 + int(55 * (index + 1) / total) if stage == "translating" else 88
@@ -422,6 +453,7 @@ class TranslationEngine:
             if stage != "translating":
                 message = f"Fallback translation {index + 1}/{total}"
 
+            chunk_start = time.monotonic()
             cache_key = hashlib.sha256(
                 f"{self.provider.provider_id}|{model_id}|{target_language}|{chunk.text}".encode()
             ).hexdigest()
@@ -435,7 +467,10 @@ class TranslationEngine:
                 except json.JSONDecodeError:
                     logger.warning("Corrupt cache entry %s ignored", cache_key[:12])
 
-            if parts is None:
+            cache_hit = parts is not None
+            if cache_hit:
+                cache_hits += 1
+            else:
                 parts = await self._translate_chunk_once(
                     chunk, language, model_id, glossary, strict=False
                 )
@@ -445,7 +480,18 @@ class TranslationEngine:
             for local, part in enumerate(parts):
                 global_index = sum(len(c.texts) for c in chunks[:index]) + local
                 translated[global_index] = part
+            logger.debug(
+                "Task %s: chunk %d/%d took %.2fs (%s)",
+                task_id, index + 1, total, time.monotonic() - chunk_start,
+                "cache hit" if cache_hit else "llm call",
+            )
             await on_progress(stage, percent, message)
+        logger.info(
+            "Task %s: stage %s: %d chunks in %.1fs wall (cache hits: %d, "
+            "LLM calls: %d, strict retries: %d, LLM time: %.1fs)",
+            task_id, stage, total, time.monotonic() - wall_start,
+            cache_hits, self._llm_calls, self._strict_retries, self._llm_seconds,
+        )
         # A None left here would ship an untranslated block silently; fail loud.
         if any(t is None for t in translated):
             raise TranslationEngineError("Internal error: some blocks were not translated")
@@ -469,11 +515,15 @@ class TranslationEngine:
         strict: bool,
     ) -> list[str]:
         context = self._chunk_context(glossary, strict)
+        llm_start = time.monotonic()
         raw = await self.provider.translate(chunk.text, language, model_id, context)
+        self._llm_seconds += time.monotonic() - llm_start
+        self._llm_calls += 1
         self._account_usage(model_id)
         parts = chunk.split_translation(raw)
         if parts is None or not self._valid_parts(chunk, parts):
             if not strict:
+                self._strict_retries += 1
                 logger.info("Chunk translation incomplete; retrying once (strict)")
                 return await self._translate_chunk_once(
                     chunk, language, model_id, glossary, strict=True
