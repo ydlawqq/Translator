@@ -11,12 +11,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+from collections.abc import Callable, Coroutine
+from typing import Any
 
+from redis.exceptions import RedisError
 from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.db.base import SessionLocal, dispose_engine, init_db
 from app.db.models.translation import TranslationTask
+from app.translation.providers.registry import get_registry
 from app.worker import queue as taskqueue
 from app.worker.handlers import get_handlers
 from app.worker.task_state import cancel_task, fail_task
@@ -30,6 +34,8 @@ TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 ORPHAN_RECOVERY_MESSAGE = "Interrupted by worker restart; please retry"
 SHUTDOWN_MESSAGE = "Interrupted by worker shutdown; please retry"
 CANCEL_POLL_SECONDS = 0.2
+DEQUEUE_BACKOFF_START_SECONDS = 1.0
+DEQUEUE_BACKOFF_MAX_SECONDS = 30.0
 
 
 async def recover_orphaned_tasks() -> int:
@@ -67,12 +73,20 @@ async def recover_orphaned_tasks() -> int:
 
 
 class Worker:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        sleep: Callable[[float], Coroutine[Any, Any, None]] = asyncio.sleep,
+    ) -> None:
         self.running = True
         self.active_tasks: set[str] = set()
+        self._sleep = sleep
+        self._backoff_task: asyncio.Task | None = None
 
     def stop(self) -> None:
         self.running = False
+        if self._backoff_task is not None:
+            self._backoff_task.cancel()
 
     async def _process(self, task_id: str) -> None:
         handlers = get_handlers()
@@ -133,8 +147,26 @@ class Worker:
                 loop.add_signal_handler(sig, self.stop)
             except NotImplementedError:  # pragma: no cover (windows)
                 pass
+        backoff = DEQUEUE_BACKOFF_START_SECONDS
         while self.running:
-            task_id = await taskqueue.dequeue_task(timeout=5)
+            try:
+                task_id = await taskqueue.dequeue_task(timeout=5)
+            except (RedisError, ConnectionError) as exc:
+                logger.warning(
+                    "Queue unreachable (%s); retrying dequeue in %.0fs", exc, backoff
+                )
+                self._backoff_task = asyncio.create_task(self._sleep(backoff))
+                try:
+                    await self._backoff_task
+                except asyncio.CancelledError:
+                    if not self.running:
+                        break  # stop() cut the backoff short: exit promptly
+                    raise  # outer cancellation must propagate
+                finally:
+                    self._backoff_task = None
+                backoff = min(backoff * 2, DEQUEUE_BACKOFF_MAX_SECONDS)
+                continue
+            backoff = DEQUEUE_BACKOFF_START_SECONDS
             if task_id is None:
                 continue
             logger.info("Dequeued translation task %s", task_id)
@@ -152,6 +184,8 @@ class Worker:
             while self.active_tasks and asyncio.get_event_loop().time() < deadline:
                 await asyncio.sleep(0.2)
         await dispose_engine()
+        await get_registry().aclose()
+        await taskqueue.close_redis()
         logger.info("Worker stopped")
 
 

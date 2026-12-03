@@ -199,3 +199,41 @@ class TestProcessOne:
 
         assert terminal_calls == []
         assert "t1" not in worker.active_tasks
+
+
+class TestDequeueBackoff:
+    async def test_redis_connection_errors_back_off_then_continue(
+        self, worker_db, queue_mocks, monkeypatch
+    ) -> None:
+        import redis.exceptions
+
+        from app.worker.run import Worker
+
+        outcomes: list[Any] = [
+            redis.exceptions.ConnectionError("Connection closed by server"),
+            redis.exceptions.ConnectionError("Connection closed by server"),
+            None,
+        ]
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        async def flaky_dequeue(timeout: int = 5) -> str | None:
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            worker.stop()  # dequeue succeeded: the loop may now exit
+            return outcome
+
+        monkeypatch.setattr("app.worker.queue.dequeue_task", flaky_dequeue)
+
+        async def noop_init_db() -> None:
+            return None
+
+        monkeypatch.setattr("app.worker.run.init_db", noop_init_db)
+        worker = Worker(sleep=fake_sleep)
+
+        await asyncio.wait_for(worker.run(), timeout=5)
+
+        assert sleeps == [1.0, 2.0], "transient Redis failures back off 1s then 2s"

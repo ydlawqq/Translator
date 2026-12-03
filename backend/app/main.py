@@ -17,6 +17,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes import all_routers
 from app.core.config import get_settings
 from app.db.base import dispose_engine, init_db
+from app.translation.providers.registry import get_registry
+from app.worker.queue import close_redis
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -29,6 +31,8 @@ async def lifespan(app: FastAPI):
     await init_db()
     yield
     await dispose_engine()
+    await get_registry().aclose()
+    await close_redis()
 
 
 def create_app() -> FastAPI:
