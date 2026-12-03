@@ -1,4 +1,8 @@
-"""Redis helpers: queue, task events (pub/sub), cancel flags, translation block cache."""
+"""Redis helpers: queue, task events (pub/sub), cancel flags, translation block cache.
+
+One lazily created process-wide client backs every helper; close_redis()
+releases it at process shutdown.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -18,45 +22,42 @@ EVENT_CHANNEL_PREFIX = "task-events:"
 CANCEL_PREFIX = "task-cancel:"
 CACHE_PREFIX = "trcache:"
 
+_redis_client: aioredis.Redis | None = None
+
 
 def _redis() -> aioredis.Redis:
-    return aioredis.from_url(get_settings().redis_url, decode_responses=True)
+    global _redis_client
+    if _redis_client is None:
+        _redis_client = aioredis.from_url(get_settings().redis_url, decode_responses=True)
+    return _redis_client
+
+
+async def close_redis() -> None:
+    """Close the shared client; the next _redis() call creates a fresh one."""
+    global _redis_client
+    if _redis_client is not None:
+        await _redis_client.aclose()
+        _redis_client = None
 
 
 async def enqueue_task(task_id: str) -> None:
-    r = _redis()
-    try:
-        await r.rpush(QUEUE_KEY, task_id)
-    finally:
-        await r.aclose()
+    await _redis().rpush(QUEUE_KEY, task_id)
 
 
 async def dequeue_task(timeout: int = 5) -> str | None:
-    r = _redis()
-    try:
-        result = await r.blpop(QUEUE_KEY, timeout=timeout)
-        if result is None:
-            return None
-        _, task_id = result
-        return task_id
-    finally:
-        await r.aclose()
+    result = await _redis().blpop(QUEUE_KEY, timeout=timeout)
+    if result is None:
+        return None
+    _, task_id = result
+    return task_id
 
 
 async def queued_task_ids() -> list[str]:
-    r = _redis()
-    try:
-        return await r.lrange(QUEUE_KEY, 0, -1)
-    finally:
-        await r.aclose()
+    return await _redis().lrange(QUEUE_KEY, 0, -1)
 
 
 async def publish_event(task_id: str, event: dict[str, Any]) -> None:
-    r = _redis()
-    try:
-        await r.publish(EVENT_CHANNEL_PREFIX + task_id, json.dumps(event, default=str))
-    finally:
-        await r.aclose()
+    await _redis().publish(EVENT_CHANNEL_PREFIX + task_id, json.dumps(event, default=str))
 
 
 async def subscribe_events(task_id: str) -> AsyncIterator[dict[str, Any]]:
@@ -74,54 +75,30 @@ async def subscribe_events(task_id: str) -> AsyncIterator[dict[str, Any]]:
     finally:
         await pubsub.unsubscribe(EVENT_CHANNEL_PREFIX + task_id)
         await pubsub.aclose()
-        await r.aclose()
 
 
 async def request_cancel(task_id: str) -> None:
-    r = _redis()
-    try:
-        await r.set(CANCEL_PREFIX + task_id, "1", ex=86400)
-    finally:
-        await r.aclose()
+    await _redis().set(CANCEL_PREFIX + task_id, "1", ex=86400)
 
 
 async def is_cancelled(task_id: str) -> bool:
-    r = _redis()
-    try:
-        return await r.exists(CANCEL_PREFIX + task_id) > 0
-    finally:
-        await r.aclose()
+    return await _redis().exists(CANCEL_PREFIX + task_id) > 0
 
 
 async def clear_cancel(task_id: str) -> None:
-    r = _redis()
-    try:
-        await r.delete(CANCEL_PREFIX + task_id)
-    finally:
-        await r.aclose()
+    await _redis().delete(CANCEL_PREFIX + task_id)
 
 
 async def cache_get(key: str) -> str | None:
-    r = _redis()
-    try:
-        return await r.get(CACHE_PREFIX + key)
-    finally:
-        await r.aclose()
+    return await _redis().get(CACHE_PREFIX + key)
 
 
 async def cache_set(key: str, value: str) -> None:
-    r = _redis()
-    try:
-        await r.set(CACHE_PREFIX + key, value, ex=get_settings().translation_cache_ttl)
-    finally:
-        await r.aclose()
+    await _redis().set(CACHE_PREFIX + key, value, ex=get_settings().translation_cache_ttl)
 
 
 async def ping() -> bool:
-    r = _redis()
     try:
-        return await r.ping()
+        return await _redis().ping()
     except Exception:
         return False
-    finally:
-        await r.aclose()
