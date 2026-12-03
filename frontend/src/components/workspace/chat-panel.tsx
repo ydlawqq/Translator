@@ -772,12 +772,13 @@ function ReasoningBlock({
   const open = userOpen ?? streaming;
 
   return (
-    <details
-      open={open}
-      onToggle={(e) => setUserOpen(e.currentTarget.open)}
-      className="rounded-lg border border-border/70 bg-muted/40"
-    >
-      <summary className="flex cursor-pointer select-none items-center gap-1.5 px-3 py-1.5 text-xs text-muted-foreground">
+    <details open={open} className="rounded-lg border border-border/70 bg-muted/40">
+      {/* Only a click is a user choice: `toggle` also fires for programmatic
+          `open` changes and would pin the block open forever. */}
+      <summary
+        onClick={() => setUserOpen(!open)}
+        className="flex cursor-pointer select-none items-center gap-1.5 px-3 py-1.5 text-xs text-muted-foreground"
+      >
         {streaming && <Loader2 className="size-3 shrink-0 animate-spin" />}
         <span>Размышления агента</span>
       </summary>
