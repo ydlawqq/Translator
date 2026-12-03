@@ -233,7 +233,9 @@ class OpenAICompatibleProvider(TranslationModelProvider):
         ]
         try:
             async with self._client(model) as client:
-                response = await client.chat(messages, temperature=0.2)
+                response = await client.chat(
+                    messages, temperature=0.2, extra=self.config.extra_body or None
+                )
         except LLMNotConfiguredError as exc:
             raise ProviderError(str(exc), user_message="Translation provider is not configured") from exc
         except LLMConnectionError as exc:

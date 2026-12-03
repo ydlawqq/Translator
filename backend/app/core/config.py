@@ -5,6 +5,7 @@ import json
 import logging
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -34,6 +35,7 @@ class TranslationProviderConfig(BaseModel):
     base_url: str = ""
     models: list[str] = Field(default_factory=list)  # explicit model list; empty -> fetch via /models
     prices: dict[str, tuple[float | None, float | None]] = Field(default_factory=dict)
+    extra_body: dict[str, Any] = Field(default_factory=dict)  # merged into every chat request
 
     @property
     def is_configured(self) -> bool:
@@ -127,6 +129,20 @@ class Settings(BaseSettings):
                             return None
 
                     prices[mid] = (_f(pin), _f(pout))
+            extra_body_raw = os.getenv(prefix + "EXTRA_BODY", "")
+            extra_body: dict[str, Any] = {}
+            if extra_body_raw.strip():
+                try:
+                    parsed = json.loads(extra_body_raw)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"{prefix}EXTRA_BODY is not valid JSON: {extra_body_raw!r} ({exc})"
+                    ) from exc
+                if not isinstance(parsed, dict):
+                    raise ValueError(
+                        f"{prefix}EXTRA_BODY must be a JSON object, got: {extra_body_raw!r}"
+                    )
+                extra_body = parsed
             models_raw = os.getenv(prefix + "MODELS", "")
             configs.append(
                 TranslationProviderConfig(
@@ -136,6 +152,7 @@ class Settings(BaseSettings):
                     base_url=os.getenv(prefix + "BASE_URL", ""),
                     models=[m.strip() for m in models_raw.split(",") if m.strip()],
                     prices=prices,
+                    extra_body=extra_body,
                 )
             )
         return configs

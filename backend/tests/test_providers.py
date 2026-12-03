@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from app.core.config import TranslationProviderConfig
+from app.core.config import Settings, TranslationProviderConfig
 from app.llm.openai_compat import LLMConnectionError, LLMResponseError
 from app.schemas.translation import ModelInfo
 from app.translation.providers.base import (
@@ -59,7 +59,7 @@ class _FakeClient:
     async def chat(self, messages: list[dict], tools=None, temperature: float = 0.2, max_tokens=None, extra=None) -> Any:
         from app.llm.openai_compat import LLMResponse
 
-        self.chat_calls.append({"messages": messages, "temperature": temperature})
+        self.chat_calls.append({"messages": messages, "temperature": temperature, "extra": extra})
         return LLMResponse(content="translated text", usage={"prompt_tokens": 11, "completion_tokens": 7})
 
 
@@ -235,6 +235,60 @@ class TestTranslate:
         monkeypatch.setattr(prov, "_client", lambda model: EmptyClient())
         with pytest.raises(ProviderError):
             await prov.translate("x", "ru", "testprov/m-lite")
+
+
+class TestExtraBody:
+    def _configure(
+        self, monkeypatch: pytest.MonkeyPatch, extra_body: str | None
+    ) -> TranslationProviderConfig:
+        monkeypatch.setenv("TRANSLATION_PROVIDER_TESTPROV_API_KEY", "sk-x")
+        monkeypatch.setenv("TRANSLATION_PROVIDER_TESTPROV_BASE_URL", "https://api.test/v1")
+        if extra_body is None:
+            monkeypatch.delenv("TRANSLATION_PROVIDER_TESTPROV_EXTRA_BODY", raising=False)
+        else:
+            monkeypatch.setenv("TRANSLATION_PROVIDER_TESTPROV_EXTRA_BODY", extra_body)
+        settings = Settings(translation_providers="testprov")
+        (config,) = settings.translation_provider_configs()
+        return config
+
+    def test_valid_object_parsed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        config = self._configure(monkeypatch, '{"thinking": {"type": "disabled"}}')
+        assert config.extra_body == {"thinking": {"type": "disabled"}}
+
+    def test_absent_and_empty_default_to_empty(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert self._configure(monkeypatch, None).extra_body == {}
+        assert self._configure(monkeypatch, "").extra_body == {}
+        assert self._configure(monkeypatch, "   ").extra_body == {}
+
+    def test_malformed_json_raises_with_env_var_and_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with pytest.raises(
+            ValueError, match="TRANSLATION_PROVIDER_TESTPROV_EXTRA_BODY"
+        ) as excinfo:
+            self._configure(monkeypatch, '{"thinking": ')
+        assert "'{\"thinking\": '" in str(excinfo.value)
+
+    def test_non_object_json_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with pytest.raises(ValueError, match="must be a JSON object"):
+            self._configure(monkeypatch, '["not", "an", "object"]')
+
+    async def test_translate_request_carries_extra_body(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        prov = OpenAICompatibleProvider(_config(extra_body={"thinking": {"type": "disabled"}}))
+        fake = _FakeClient(prov, models_payload=[])
+        monkeypatch.setattr(prov, "_client", lambda model: fake)
+        await prov.translate("hello", "Russian", "testprov/m-lite")
+        assert fake.chat_calls[0]["extra"] == {"thinking": {"type": "disabled"}}
+
+    async def test_glossary_request_carries_extra_body(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        prov = OpenAICompatibleProvider(_config(extra_body={"thinking": {"type": "disabled"}}))
+        fake = _FakeClient(prov, models_payload=[])
+        monkeypatch.setattr(prov, "_client", lambda model: fake)
+        await prov.complete("system", "excerpt", "testprov/m-lite")
+        assert fake.chat_calls[0]["extra"] == {"thinking": {"type": "disabled"}}
+
+    async def test_empty_extra_body_sends_none(self, provider) -> None:
+        prov, fake = provider
+        await prov.translate("x", "Russian", "testprov/m-lite")
+        assert fake.chat_calls[0]["extra"] is None
 
 
 class TestEstimateCost:
