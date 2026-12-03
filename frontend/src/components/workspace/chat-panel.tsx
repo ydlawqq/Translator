@@ -41,21 +41,24 @@ import {
 // Local message model
 // ---------------------------------------------------------------------------
 
-interface ToolStatus {
-  tool: string;
-  status: "running" | "done";
-  detail: string | null;
-}
+type AssistantPart =
+  | { id: string; kind: "text"; text: string }
+  | {
+      id: string;
+      kind: "tool";
+      tool: string;
+      status: "running" | "done";
+      detail: string | null;
+    }
+  | { id: string; kind: "papers"; papers: Paper[] };
 
 type ChatMessage =
   | { kind: "user"; id: string; content: string }
   | {
       kind: "assistant";
       id: string;
-      content: string;
       reasoning: string;
-      tools: ToolStatus[];
-      papers: Paper[];
+      parts: AssistantPart[];
       error: AgentErrorEvent | null;
       interrupted: boolean;
     }
@@ -196,10 +199,16 @@ export function ChatPanel({
               : {
                   kind: "assistant" as const,
                   id: m.id,
-                  content: m.content,
                   reasoning: "",
-                  tools: [],
-                  papers: [],
+                  parts: m.content
+                    ? [
+                        {
+                          id: crypto.randomUUID(),
+                          kind: "text" as const,
+                          text: m.content,
+                        },
+                      ]
+                    : [],
                   error: null,
                   interrupted: false,
                 }
@@ -233,7 +242,22 @@ export function ChatPanel({
             for (let j = idx + 1; j < next.length; j++) {
               const msg = next[j];
               if (msg.kind === "assistant") {
-                next[j] = { ...msg, papers: r.value.papers };
+                // The results arrived before this answer was generated, so the
+                // papers parts go before its text; repeated searches stack in order.
+                let insertAt = 0;
+                while (
+                  insertAt < msg.parts.length &&
+                  msg.parts[insertAt].kind === "papers"
+                ) {
+                  insertAt++;
+                }
+                const parts = [...msg.parts];
+                parts.splice(insertAt, 0, {
+                  id: crypto.randomUUID(),
+                  kind: "papers",
+                  papers: r.value.papers,
+                });
+                next[j] = { ...msg, parts };
                 break;
               }
             }
@@ -292,10 +316,8 @@ export function ChatPanel({
         {
           kind: "assistant",
           id: assistantId,
-          content: "",
           reasoning: "",
-          tools: [],
-          papers: [],
+          parts: [],
           error: null,
           interrupted: false,
         },
@@ -315,11 +337,30 @@ export function ChatPanel({
         const addReasoning = pendingReasoning;
         pendingText = "";
         pendingReasoning = "";
-        updateAssistant(assistantId, (m) => ({
-          ...m,
-          content: addText ? m.content + addText : m.content,
-          reasoning: addReasoning ? m.reasoning + addReasoning : m.reasoning,
-        }));
+        updateAssistant(assistantId, (m) => {
+          let parts = m.parts;
+          if (addText) {
+            const last = m.parts[m.parts.length - 1];
+            if (last && last.kind === "text") {
+              const appended = [...m.parts];
+              appended[appended.length - 1] = {
+                ...last,
+                text: last.text + addText,
+              };
+              parts = appended;
+            } else {
+              parts = [
+                ...m.parts,
+                { id: crypto.randomUUID(), kind: "text", text: addText },
+              ];
+            }
+          }
+          return {
+            ...m,
+            parts,
+            reasoning: addReasoning ? m.reasoning + addReasoning : m.reasoning,
+          };
+        });
       };
       const flushTimer = window.setInterval(flushBuffered, 100);
 
@@ -361,41 +402,57 @@ export function ChatPanel({
               }
               case "tool": {
                 const d = data as AgentToolEvent;
+                flushBuffered();
                 updateAssistant(assistantId, (m) => {
-                  const tools = [...m.tools];
+                  const parts = [...m.parts];
                   let idx = -1;
-                  for (let i = tools.length - 1; i >= 0; i--) {
-                    if (tools[i].status === "running" && tools[i].tool === d.tool) {
-                      idx = i;
-                      break;
+                  if (d.status === "done") {
+                    for (let i = parts.length - 1; i >= 0; i--) {
+                      const p = parts[i];
+                      if (
+                        p.kind === "tool" &&
+                        p.status === "running" &&
+                        p.tool === d.tool
+                      ) {
+                        idx = i;
+                        break;
+                      }
                     }
                   }
-                  const entry: ToolStatus = {
+                  const part: AssistantPart = {
+                    id: crypto.randomUUID(),
+                    kind: "tool",
                     tool: d.tool,
                     status: d.status,
                     detail: d.detail ?? null,
                   };
-                  if (idx >= 0 || d.status === "running") {
-                    if (idx >= 0) tools[idx] = entry;
-                    else tools.push(entry);
-                  } else {
-                    tools.push(entry);
-                  }
-                  return { ...m, tools };
+                  if (idx >= 0) parts[idx] = part;
+                  else parts.push(part);
+                  return { ...m, parts };
                 });
                 break;
               }
               case "results": {
                 const d = data as AgentResultsEvent;
-                if (d?.papers?.length)
+                if (d?.papers?.length) {
+                  flushBuffered();
                   updateAssistant(assistantId, (m) => ({
                     ...m,
-                    papers: [...m.papers, ...d.papers],
+                    parts: [
+                      ...m.parts,
+                      {
+                        id: crypto.randomUUID(),
+                        kind: "papers",
+                        papers: d.papers,
+                      },
+                    ],
                   }));
+                }
                 break;
               }
               case "error": {
                 const d = data as AgentErrorEvent;
+                flushBuffered();
                 updateAssistant(assistantId, (m) => ({
                   ...m,
                   error: {
@@ -624,10 +681,8 @@ function AssistantMessageView({
   onOpenPaper: (paper: Paper) => void;
 }) {
   const hasBody =
-    message.content.length > 0 ||
+    message.parts.length > 0 ||
     message.reasoning.length > 0 ||
-    message.tools.length > 0 ||
-    message.papers.length > 0 ||
     message.error ||
     message.interrupted;
 
@@ -640,50 +695,61 @@ function AssistantMessageView({
     );
   }
 
+  const hasVisibleText = message.parts.some(
+    (p) => p.kind === "text" && p.text.length > 0
+  );
+  const lastPart = message.parts[message.parts.length - 1];
+  const showCursor =
+    streaming && lastPart?.kind === "text" && lastPart.text.length > 0;
+
   return (
     <div className="flex flex-col gap-3">
       {message.reasoning && (
         <ReasoningBlock
           text={message.reasoning}
-          streaming={streaming && message.content.length === 0}
+          streaming={streaming && !hasVisibleText}
         />
       )}
 
-      {message.tools.length > 0 && (
-        <div className="flex flex-col gap-1.5">
-          {message.tools.map((t, i) => (
+      {message.parts.map((part) => {
+        if (part.kind === "text") {
+          return part.text ? (
+            <Markdown key={part.id} content={part.text} />
+          ) : null;
+        }
+        if (part.kind === "tool") {
+          return (
             <div
-              key={`${t.tool}-${i}`}
+              key={part.id}
               className="flex items-center gap-2 text-xs text-muted-foreground"
             >
-              {t.status === "running" ? (
+              {part.status === "running" ? (
                 <Loader2 className="size-3.5 shrink-0 animate-spin" />
               ) : (
                 <CircleCheck className="size-3.5 shrink-0" />
               )}
               <span>
-                {t.status === "running" ? toolRunningLabel(t.tool) : toolDoneLabel(t.tool)}
+                {part.status === "running"
+                  ? toolRunningLabel(part.tool)
+                  : toolDoneLabel(part.tool)}
               </span>
             </div>
-          ))}
-        </div>
-      )}
+          );
+        }
+        return (
+          <div key={part.id} className="flex flex-col gap-2">
+            {part.papers.map((p) => (
+              <ArticleCard key={p.arxiv_id} paper={p} onOpen={onOpenPaper} />
+            ))}
+          </div>
+        );
+      })}
 
-      {message.content && <Markdown content={message.content} />}
-
-      {streaming && message.content && (
+      {showCursor && (
         <span
           aria-hidden
           className="-mt-1 inline-block h-4 w-2 animate-pulse rounded-sm bg-foreground/70"
         />
-      )}
-
-      {message.papers.length > 0 && (
-        <div className="flex flex-col gap-2">
-          {message.papers.map((p) => (
-            <ArticleCard key={p.arxiv_id} paper={p} onOpen={onOpenPaper} />
-          ))}
-        </div>
       )}
 
       {message.error && <ChatErrorAlert error={message.error} />}
