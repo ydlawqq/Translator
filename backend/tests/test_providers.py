@@ -37,12 +37,6 @@ class _ScriptedClient:
         self.outcomes = list(outcomes)
         self.attempts = 0
 
-    async def __aenter__(self) -> "_ScriptedClient":
-        return self
-
-    async def __aexit__(self, *exc: Any) -> None:
-        return None
-
     async def chat(self, messages: list[dict], tools=None, temperature: float = 0.2, max_tokens=None, extra=None) -> Any:
         self.attempts += 1
         outcome = self.outcomes.pop(0)
@@ -87,12 +81,6 @@ class _FakeClient:
         self.models_payload = models_payload
         self.fail_models = fail_models
         self.chat_calls: list[dict] = []
-
-    async def __aenter__(self) -> "_FakeClient":
-        return self
-
-    async def __aexit__(self, *exc: Any) -> None:
-        return None
 
     async def list_models(self) -> list[dict]:
         if self.fail_models:
@@ -248,12 +236,6 @@ class TestTranslate:
         prov = OpenAICompatibleProvider(_config())
 
         class EmptyClient:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return None
-
             async def chat(self, *a, **kw):
                 return LLMResponse(content="   ", usage={})
 
@@ -381,6 +363,17 @@ class TestRegistry:
         registry = ProviderRegistry([])
         assert registry.list_provider_ids() == []
 
+    async def test_aclose_closes_every_provider(self, monkeypatch) -> None:
+        registry = ProviderRegistry([_config(), _config(id="other", name="Other")])
+        closed: list[str] = []
+
+        async def spy_aclose(self: OpenAICompatibleProvider) -> None:
+            closed.append(self.provider_id)
+
+        monkeypatch.setattr(OpenAICompatibleProvider, "aclose", spy_aclose)
+        await registry.aclose()
+        assert sorted(closed) == ["other", "testprov"]
+
 
 class TestAbcContract:
     def test_base_defaults(self) -> None:
@@ -479,7 +472,7 @@ class TestCompletionRetries:
             )
 
         def make_client(model: str) -> OpenAICompatibleClient:
-            # fresh client per attempt: _complete closes it on exiting the with-block
+            # bypasses the provider's client cache: each call builds a real client on MockTransport
             client = OpenAICompatibleClient(
                 LLMConfig(api_key="k", base_url="https://api.test/v1", model="m-lite")
             )
@@ -494,3 +487,33 @@ class TestCompletionRetries:
         assert completion.usage == {"prompt_tokens": 11, "completion_tokens": 7}
         assert len(requests) == 2
         assert sleeps == [7.0]
+
+
+class TestClientReuse:
+    async def test_one_client_per_model_reused_and_closed(self, monkeypatch) -> None:
+        built: list[str] = []
+        closed: list[str] = []
+
+        class SpyClient:
+            def __init__(self, config: Any) -> None:
+                built.append(config.model)
+                self.config = config
+
+            async def chat(self, messages, tools=None, temperature=0.2, max_tokens=None, extra=None):
+                return _ok_response()
+
+            async def aclose(self) -> None:
+                closed.append(self.config.model)
+
+        monkeypatch.setattr(
+            "app.translation.providers.openai_compatible.OpenAICompatibleClient", SpyClient
+        )
+        prov = OpenAICompatibleProvider(_config())
+        await prov.translate("x", "ru", "testprov/m-lite")
+        await prov.translate("y", "ru", "testprov/m-lite")
+        await prov.translate("z", "ru", "testprov/m-pro")
+
+        assert built == ["m-lite", "m-pro"], "one client per model, reused across calls"
+        assert closed == [], "callers must not close the shared client"
+        await prov.aclose()
+        assert sorted(closed) == ["m-lite", "m-pro"]

@@ -1,11 +1,15 @@
+# noqa: SIZE_OK — one provider: prompts, model catalogue, retrying completion,
+# pricing and glossary parsing all hang off one config object; splitting them
+# would scatter provider-internal helpers (_strip_code_fences) across modules.
 """OpenAI-compatible translation provider.
 
 Works with any endpoint exposing /chat/completions and /models (OpenAI,
 OpenRouter, vLLM, LiteLLM, ...). Config comes from
 app.core.config.TranslationProviderConfig (TRANSLATION_PROVIDER_<ID>_* env vars).
 
-One low-level OpenAICompatibleClient instance per model call; no shared state
-with the Research Agent circuit (instruction.md section 4.3).
+One low-level OpenAICompatibleClient per model, created lazily and reused
+across calls (TCP+TLS handshake once); no shared state with the Research
+Agent circuit (instruction.md section 4.3).
 """
 from __future__ import annotations
 
@@ -119,20 +123,30 @@ class OpenAICompatibleProvider(TranslationModelProvider):
         self._sleep = sleep
         self._models_cache: list[ModelInfo] | None = None
         self._models_cached_at: float = 0.0
+        self._clients: dict[str, OpenAICompatibleClient] = {}
 
     # -- client ---------------------------------------------------------
 
     def _client(self, model: str) -> OpenAICompatibleClient:
         from app.llm.openai_compat import LLMConfig
 
-        return OpenAICompatibleClient(
-            LLMConfig(
-                api_key=self.config.api_key,
-                base_url=self.config.base_url,
-                model=model,
-                timeout=self._timeout,
+        client = self._clients.get(model)
+        if client is None:
+            client = OpenAICompatibleClient(
+                LLMConfig(
+                    api_key=self.config.api_key,
+                    base_url=self.config.base_url,
+                    model=model,
+                    timeout=self._timeout,
+                )
             )
-        )
+            self._clients[model] = client
+        return client
+
+    async def aclose(self) -> None:
+        for client in self._clients.values():
+            await client.aclose()
+        self._clients.clear()
 
     def _validate_config(self) -> None:
         if not self.config.is_configured:
@@ -160,8 +174,7 @@ class OpenAICompatibleProvider(TranslationModelProvider):
         dynamic_ids: list[str] = []
         if self.config.is_configured:
             try:
-                async with self._client("") as client:
-                    entries = await client.list_models()
+                entries = await self._client("").list_models()
                 for entry in entries:
                     mid = str(entry.get("id") or "").strip()
                     if mid:
@@ -260,12 +273,12 @@ class OpenAICompatibleProvider(TranslationModelProvider):
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ]
+        client = self._client(model)
         for attempt in range(1, MAX_COMPLETION_ATTEMPTS + 1):
             try:
-                async with self._client(model) as client:
-                    response = await client.chat(
-                        messages, temperature=0.2, extra=self.config.extra_body or None
-                    )
+                response = await client.chat(
+                    messages, temperature=0.2, extra=self.config.extra_body or None
+                )
             except LLMNotConfiguredError as exc:
                 raise ProviderError(str(exc), user_message="Translation provider is not configured") from exc
             except (LLMConnectionError, LLMResponseError) as exc:

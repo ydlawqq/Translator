@@ -98,6 +98,11 @@ class ProviderRegistry:
                 return info
         return None
 
+    async def aclose(self) -> None:
+        """Close every provider's cached HTTP clients (process shutdown)."""
+        for provider in self._providers.values():
+            await provider.aclose()
+
 
 _registry: ProviderRegistry | None = None
 

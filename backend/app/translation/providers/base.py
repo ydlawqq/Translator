@@ -90,3 +90,6 @@ class TranslationModelProvider(ABC):
         self, input_tokens: int, output_tokens: int, model_id: str
     ) -> float | None:
         """Cost in USD, or None when prices are unknown. Never invents numbers."""
+
+    async def aclose(self) -> None:
+        """Release cached HTTP clients at process shutdown (default: nothing cached)."""

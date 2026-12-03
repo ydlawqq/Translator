@@ -85,6 +85,9 @@ def _retry_after_seconds(resp: httpx.Response) -> float | None:
     return seconds if seconds >= 0 else None
 
 
+HTTP_POOL_LIMITS = httpx.Limits(max_connections=32, max_keepalive_connections=16)
+
+
 class OpenAICompatibleClient:
     """Thin async client for chat completions (with tools, with streaming) and /models."""
 
@@ -94,6 +97,7 @@ class OpenAICompatibleClient:
             base_url=config.base_url.rstrip("/"),
             headers={"Authorization": f"Bearer {config.api_key}"},
             timeout=httpx.Timeout(config.timeout, connect=15.0),
+            limits=HTTP_POOL_LIMITS,
         )
 
     async def aclose(self) -> None:
