@@ -103,10 +103,11 @@ Body: `{"model_id":"openai/gpt-4o-mini","arxiv_id":"2401.12345","target_language
 ### POST /api/translations
 Body (`TranslationCreateRequest`):
 ```json
-{"arxiv_id":"2401.12345","target_language":"ru","model_id":"openai/gpt-4o-mini","settings":{"mode":"auto","chunk_char_limit":6000,"keep_glossary":true,"max_blocks_per_call":1},"budget_limit_usd":0.5}
+{"arxiv_id":"2401.12345","target_language":"ru","model_id":"openai/gpt-4o-mini","settings":{"mode":"auto","chunk_char_limit":6000,"keep_glossary":true,"max_blocks_per_call":12},"budget_limit_usd":0.5}
 ```
 → 202 `{"task_id":"<uuid>","status":"queued","detail":null}`
 Ошибки: 400 (параметры), 404 (статья), 409 (уже есть активная задача для пары статья+язык — необязательно), 503 (провайдер не настроен/модель недоступна).
+`max_blocks_per_call` — сколько замаскированных блоков уходит в один LLM-вызов (ограничен `chunk_char_limit`); чанк из нескольких блоков, потерявший маркеры даже после строгого ретрая, переводится половинами рекурсивно.
 
 ### GET /api/translations → `{"translations":[TranslationTaskResponse]}`
 ### GET /api/translations/{task_id} → `TranslationTaskResponse` | 404
