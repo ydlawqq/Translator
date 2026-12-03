@@ -4,6 +4,7 @@ No network, no real LLM, no real Redis — everything in-memory.
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import tarfile
@@ -24,7 +25,7 @@ from app.translation.engine import (
     _split_chunk,
     estimate_document_cost,
 )
-from app.translation.providers.base import TranslationModelProvider
+from app.translation.providers.base import ProviderCompletion, TranslationModelProvider
 from app.worker.task_state import TaskCancelled
 
 pytest.importorskip("weasyprint")
@@ -50,6 +51,12 @@ on all benchmarks considered in this study.
 \end{document}
 """
 
+ONE_BLOCK_TEX = r"""\documentclass{article}
+\begin{document}
+The transformer uses attention \cite{vaswani2017}.
+\end{document}
+"""
+
 
 def make_tar_gz(entries: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
@@ -70,7 +77,6 @@ class FakeProvider(TranslationModelProvider):
     inject_breakage: bool = False
     translate_calls: int = 0
     complete_calls: int = 0
-    _last_usage: dict = field(default_factory=dict)
 
     async def list_models(self) -> list[ModelInfo]:
         return []
@@ -83,9 +89,8 @@ class FakeProvider(TranslationModelProvider):
 
     async def translate(
         self, text: str, target_language: str, model_id: str, context: str = ""
-    ) -> str:
+    ) -> ProviderCompletion:
         self.translate_calls += 1
-        self._last_usage = dict(self.usage_per_call)
         if self.break_placeholders:
             out = []
             i = 0
@@ -96,7 +101,7 @@ class FakeProvider(TranslationModelProvider):
                     continue
                 out.append(text[i])
                 i += 1
-            return "[RU] " + "".join(out)
+            return ProviderCompletion(text="[RU] " + "".join(out), usage=dict(self.usage_per_call))
         if text.startswith("⟦B"):
             # Multi-block prompt: the answer must keep the ⟦B<k>⟧ structure.
             out = []
@@ -105,20 +110,18 @@ class FakeProvider(TranslationModelProvider):
                 out.append(f"{marker} [RU] {body}")
                 if self.inject_breakage and "attention mechanisms" in body:
                     out[-1] += " \\undefinedbreakagecommand{x}"
-            return "\n\n".join(out)
+            return ProviderCompletion(text="\n\n".join(out), usage=dict(self.usage_per_call))
         translated = "[RU] " + text
         if self.inject_breakage and "attention mechanisms" in text:
             translated += " \\undefinedbreakagecommand{x}"
-        return translated
+        return ProviderCompletion(text=translated, usage=dict(self.usage_per_call))
 
-    async def complete(self, system: str, user: str, model_id: str) -> str:
+    async def complete(self, system: str, user: str, model_id: str) -> ProviderCompletion:
         self.complete_calls += 1
-        self._last_usage = dict(self.usage_per_call)
-        return json.dumps({"attention": "внимание", "transformer": "трансформер"})
-
-    def consume_usage(self) -> dict:
-        usage, self._last_usage = self._last_usage, {}
-        return usage
+        return ProviderCompletion(
+            text=json.dumps({"attention": "внимание", "transformer": "трансформер"}),
+            usage=dict(self.usage_per_call),
+        )
 
     def estimate_cost(self, input_tokens: int, output_tokens: int, model_id: str) -> float | None:
         prices = self.prices.get(model_id.split("/")[-1])
@@ -135,13 +138,12 @@ class MarkerOnlyBreakProvider(FakeProvider):
 
     async def translate(
         self, text: str, target_language: str, model_id: str, context: str = ""
-    ) -> str:
+    ) -> ProviderCompletion:
         self.translate_calls += 1
-        self._last_usage = dict(self.usage_per_call)
         self.request_texts.append(text)
         if "⟦B" in text:
-            return "[RU] markers dropped"
-        return "[RU] " + text
+            return ProviderCompletion(text="[RU] markers dropped", usage=dict(self.usage_per_call))
+        return ProviderCompletion(text="[RU] " + text, usage=dict(self.usage_per_call))
 
 
 class FakeArxiv:
@@ -198,6 +200,30 @@ def make_pdf_bytes() -> bytes:
             {"type": "paragraph", "text": "Some sample body text for the paper.", "page": 1},
         ],
         "Sample Paper",
+        "ru",
+    )
+
+
+def make_concurrency_pdf_bytes() -> bytes:
+    """Four plain-text blocks whose translated order is assertable in the PDF."""
+    from app.processing.pdf_generate import render_pdf
+
+    return render_pdf(
+        [
+            {"type": "heading", "text": "Introduction", "page": 1},
+            {
+                "type": "paragraph",
+                "text": "The transformer architecture uses attention mechanisms.",
+                "page": 1,
+            },
+            {"type": "heading", "text": "Method", "page": 1},
+            {
+                "type": "paragraph",
+                "text": "We compute the loss with gradient descent.",
+                "page": 1,
+            },
+        ],
+        "Concurrency Paper",
         "ru",
     )
 
@@ -301,7 +327,7 @@ async def test_glossary_failure_continues(queue, latex_source, storage) -> None:
 
     async def broken_complete(system, user, model_id):
         provider.complete_calls += 1
-        return "this is not json"
+        return ProviderCompletion(text="this is not json", usage={})
 
     provider.complete = broken_complete  # type: ignore[method-assign]
     engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
@@ -347,9 +373,10 @@ async def test_budget_not_enforced_without_prices(queue, latex_source, storage) 
     assert result.mode == "latex"
 
 
-async def test_placeholder_loss_retries_then_fails(queue, latex_source, storage) -> None:
+async def test_placeholder_loss_retries_then_fails(queue, storage) -> None:
     provider = FakeProvider(break_placeholders=True)
-    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    source = make_tar_gz({"src/main.tex": ONE_BLOCK_TEX.encode()})
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=source))
     with pytest.raises(TranslationEngineError, match="placeholder"):
         await _run(engine, task_id="t-broken", settings={"max_blocks_per_call": 1})
     assert provider.translate_calls == 2, "exactly one strict retry after failure"
@@ -483,3 +510,146 @@ async def test_chunk_ordering_respects_limit(queue, storage) -> None:
     parts = grouped[0].split_translation("⟦B1⟧ a ⟦B2⟧ b ⟦B3⟧ c")
     assert parts == ["a", "b", "c"]
     assert grouped[0].split_translation("⟦B1⟧ a b") is None
+
+
+def _gated_translate(
+    provider: FakeProvider,
+    gate: asyncio.Event,
+    inflight: list[int],
+    max_inflight: list[int],
+    needed: int,
+):
+    """translate() that blocks until `needed` calls are in flight; records the peak."""
+    original_translate = provider.translate
+
+    async def gated(text, target_language, model_id, context=""):
+        inflight[0] += 1
+        max_inflight[0] = max(max_inflight[0], inflight[0])
+        if inflight[0] >= needed:
+            gate.set()
+        try:
+            await asyncio.wait_for(gate.wait(), timeout=2)
+            return await original_translate(text, target_language, model_id, context)
+        finally:
+            inflight[0] -= 1
+
+    return gated
+
+
+def _block_count(pdf_bytes: bytes) -> int:
+    from app.processing.pdf_extract import extract_text
+
+    return len(extract_text(pdf_bytes))
+
+
+async def test_chunks_translate_concurrently(queue, storage) -> None:
+    pdf_bytes = make_concurrency_pdf_bytes()
+    provider = FakeProvider()
+    gate = asyncio.Event()
+    inflight = [0]
+    max_inflight = [0]
+
+    provider.translate = _gated_translate(provider, gate, inflight, max_inflight, needed=2)  # type: ignore[method-assign]
+    engine = TranslationEngine(
+        provider, storage=storage, arxiv=FakeArxiv(source=None, pdf=pdf_bytes)
+    )
+    await _run(engine, task_id="t-conc", settings={"max_blocks_per_call": 1}, concurrency=2)
+    assert inflight[0] == 0
+    assert max_inflight[0] == 2
+    expected_chunks = _block_count(pdf_bytes)
+    assert expected_chunks >= 3
+    assert provider.translate_calls == expected_chunks
+
+
+async def test_results_placed_in_document_order(queue, storage) -> None:
+    pdf_bytes = make_concurrency_pdf_bytes()
+    provider = FakeProvider()
+    original_translate = provider.translate
+    ticks_by_text = {"Introduction": 30, "transformer": 1, "Method": 20, "We compute": 2}
+
+    async def variable_translate(text, target_language, model_id, context=""):
+        ticks = next((n for key, n in ticks_by_text.items() if key in text), 0)
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        return await original_translate(text, target_language, model_id, context)
+
+    provider.translate = variable_translate  # type: ignore[method-assign]
+    engine = TranslationEngine(
+        provider, storage=storage, arxiv=FakeArxiv(source=None, pdf=pdf_bytes)
+    )
+    result, _ = await _run(
+        engine, task_id="t-order", settings={"max_blocks_per_call": 1}, concurrency=4
+    )
+    assert result.mode == "pdf"
+
+    import pymupdf
+
+    stored = storage.read_bytes(result.file_path.split("/"))
+    with pymupdf.open(stream=stored, filetype="pdf") as doc:
+        text = "".join(page.get_text() for page in doc)
+    assert text.index("[RU] Introduction") < text.index("[RU] The transformer")
+    assert text.index("[RU] The transformer") < text.index("[RU] Method")
+    assert text.index("[RU] Method") < text.index("[RU] We compute")
+
+
+async def test_progress_never_concurrent(queue, storage) -> None:
+    pdf_bytes = make_concurrency_pdf_bytes()
+    provider = FakeProvider()
+    gate = asyncio.Event()
+    inflight = [0]
+    max_inflight = [0]
+    inside_progress = False
+    events: list[tuple[str, int, str | None]] = []
+
+    async def checking_on_progress(stage: str, percent: int, message: str | None) -> None:
+        nonlocal inside_progress
+        assert not inside_progress, "on_progress must never run concurrently"
+        inside_progress = True
+        await asyncio.sleep(0)
+        inside_progress = False
+        events.append((stage, percent, message))
+
+    provider.translate = _gated_translate(provider, gate, inflight, max_inflight, needed=2)  # type: ignore[method-assign]
+    engine = TranslationEngine(
+        provider, storage=storage, arxiv=FakeArxiv(source=None, pdf=pdf_bytes)
+    )
+    await engine.run(
+        task_id="t-progress-lock",
+        arxiv_id="2401.00001",
+        target_language="ru",
+        model_id="fake/m",
+        settings={"max_blocks_per_call": 1},
+        on_progress=checking_on_progress,
+        concurrency=4,
+    )
+    translating = [e for e in events if e[0] == "translating"]
+    assert len(translating) == _block_count(pdf_bytes)
+
+
+async def test_progress_reports_each_chunk_exactly_once(queue, storage) -> None:
+    pdf_bytes = make_concurrency_pdf_bytes()
+    provider = FakeProvider()
+    engine = TranslationEngine(
+        provider, storage=storage, arxiv=FakeArxiv(source=None, pdf=pdf_bytes)
+    )
+    result, events = await _run(
+        engine, task_id="t-once", settings={"max_blocks_per_call": 1}, concurrency=4
+    )
+    assert result.mode == "pdf"
+    reported = [(p, m) for stage, p, m in events if stage == "translating"]
+    total = _block_count(pdf_bytes)
+    assert len(reported) == total
+    assert [p for p, _ in reported] == [30 + int(55 * k / total) for k in range(1, total + 1)]
+    assert [m for _, m in reported] == [f"Block {k}/{total}" for k in range(1, total + 1)]
+
+
+async def test_usage_accounted_exactly_under_concurrency(queue, latex_source, storage) -> None:
+    provider = FakeProvider()
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    result, _ = await _run(
+        engine, task_id="t-usage", settings={"max_blocks_per_call": 1}, concurrency=2
+    )
+    expected_blocks = sum(1 for s in segment_latex(TINY_TEX) if s.translatable)
+    # one 100/50 usage per translated block + one for the glossary call
+    assert result.tokens_used["prompt_tokens"] == (expected_blocks + 1) * 100
+    assert result.tokens_used["completion_tokens"] == (expected_blocks + 1) * 50

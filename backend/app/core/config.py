@@ -10,6 +10,8 @@ from typing import Any
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.schemas.translation import DEFAULT_TRANSLATION_CONCURRENCY
+
 logger = logging.getLogger(__name__)
 
 
@@ -82,6 +84,7 @@ class Settings(BaseSettings):
 
     # Worker / task limits
     max_concurrent_translations: int = 1
+    translation_concurrency: int = DEFAULT_TRANSLATION_CONCURRENCY
     translation_task_timeout: int = 900  # seconds
     max_parallel_tasks_per_user: int = 3
     arxiv_request_interval: float = 1.0  # min seconds between arXiv HTTP calls

@@ -10,6 +10,7 @@ from app.schemas.common import SUPPORTED_LANGUAGES
 TranslationMode = Literal["auto", "latex", "pdf"]
 
 DEFAULT_MAX_BLOCKS_PER_CALL = 12
+DEFAULT_TRANSLATION_CONCURRENCY = 4
 
 
 class PricingInfo(BaseModel):

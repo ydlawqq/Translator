@@ -13,6 +13,7 @@ import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
 from app.db.models.translation import TranslationResult, TranslationTask
 from app.translation.engine import (
     TranslationEngine,
@@ -63,6 +64,7 @@ async def handle_translation(session: AsyncSession, task_id: str) -> None:
             budget_limit_usd=task.budget_limit_usd,
             on_progress=on_progress,
             paper_title=task.paper_title,
+            concurrency=get_settings().translation_concurrency,
         )
     except TaskCancelled:
         await cancel_task(session, task_id)

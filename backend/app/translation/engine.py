@@ -41,7 +41,11 @@ from app.processing.pdf_extract import extract_text
 from app.processing.pdf_generate import render_pdf
 from app.processing.source_unpack import SourceUnpackError, find_main_tex, unpack_source
 from app.schemas.common import SUPPORTED_LANGUAGES
-from app.schemas.translation import DEFAULT_MAX_BLOCKS_PER_CALL, EstimateCostResponse
+from app.schemas.translation import (
+    DEFAULT_MAX_BLOCKS_PER_CALL,
+    DEFAULT_TRANSLATION_CONCURRENCY,
+    EstimateCostResponse,
+)
 from app.translation.providers.base import ProviderError, TranslationModelProvider
 from app.worker import queue as taskqueue
 from app.worker import task_state
@@ -175,6 +179,7 @@ class TranslationEngine:
         self._llm_calls = 0
         self._strict_retries = 0
         self._llm_seconds = 0.0
+        self._units = 0
 
     @property
     def storage(self) -> LocalStorage:
@@ -201,6 +206,7 @@ class TranslationEngine:
         budget_limit_usd: float | None = None,
         on_progress: ProgressCallback,
         paper_title: str | None = None,
+        concurrency: int = DEFAULT_TRANSLATION_CONCURRENCY,
     ) -> TranslationRunResult:
         settings = settings or {}
         language = _language_name(target_language)
@@ -287,6 +293,7 @@ class TranslationEngine:
                 glossary=glossary,
                 budget_limit_usd=budget_limit_usd,
                 on_progress=on_progress,
+                concurrency=concurrency,
             )
             logger.info(
                 "Task %s: stage translating took %.1fs", task_id, time.monotonic() - stage_start
@@ -342,6 +349,7 @@ class TranslationEngine:
                         budget_limit_usd=budget_limit_usd,
                         on_progress=on_progress,
                         stage="generating_pdf",
+                        concurrency=concurrency,
                     )
                     _apply_translations(blocks[:MAX_FALLBACK_BLOCKS], fb_items, fb_translated)
                     blocks = blocks[:MAX_FALLBACK_BLOCKS]
@@ -430,9 +438,9 @@ class TranslationEngine:
         system, user = build_glossary_prompt(excerpt, language)
         for attempt in (1, 2):
             try:
-                raw = await self.provider.complete(system, user, model_id)
-                self._account_usage(model_id)
-                glossary = parse_glossary_json(raw)
+                completion = await self.provider.complete(system, user, model_id)
+                self._account_usage(completion.usage, model_id)
+                glossary = parse_glossary_json(completion.text)
                 if glossary:
                     logger.info("Glossary built: %d terms", len(glossary))
                     return glossary
@@ -454,39 +462,62 @@ class TranslationEngine:
         budget_limit_usd: float | None,
         on_progress: ProgressCallback,
         stage: str = "translating",
+        concurrency: int = DEFAULT_TRANSLATION_CONCURRENCY,
     ) -> None:
         total = len(chunks)
         self._cache_hits = 0
         self._llm_calls = 0
         self._strict_retries = 0
         self._llm_seconds = 0.0
+        self._units = 0
         wall_start = time.monotonic()
-        for index, chunk in enumerate(chunks):
-            await task_state.check_cancelled(task_id)
-            percent = 30 + int(55 * (index + 1) / total) if stage == "translating" else 88
-            message = f"Block {index + 1}/{total}"
-            if stage != "translating":
-                message = f"Fallback translation {index + 1}/{total}"
+        semaphore = asyncio.Semaphore(max(1, concurrency))
+        progress_lock = asyncio.Lock()
+        completed = 0
 
-            chunk_start = time.monotonic()
-            hits_before = self._cache_hits
-            parts = await self._translate_unit(
-                chunk, language, target_language, model_id, glossary
-            )
-            self._enforce_budget(budget_limit_usd)
-            for local, part in enumerate(parts):
-                global_index = sum(len(c.texts) for c in chunks[:index]) + local
-                translated[global_index] = part
-            logger.debug(
-                "Task %s: chunk %d/%d took %.2fs (cache hits: %d)",
-                task_id, index + 1, total, time.monotonic() - chunk_start,
-                self._cache_hits - hits_before,
-            )
-            await on_progress(stage, percent, message)
+        async def translate_one(index: int, chunk: _Chunk) -> None:
+            nonlocal completed
+            async with semaphore:
+                await task_state.check_cancelled(task_id)
+                self._enforce_budget(budget_limit_usd)
+                chunk_start = time.monotonic()
+                hits_before = self._cache_hits
+                parts = await self._translate_unit(
+                    chunk, language, target_language, model_id, glossary
+                )
+                self._enforce_budget(budget_limit_usd)
+                for local, part in enumerate(parts):
+                    global_index = sum(len(c.texts) for c in chunks[:index]) + local
+                    translated[global_index] = part
+            async with progress_lock:
+                completed += 1
+                percent = 30 + int(55 * completed / total) if stage == "translating" else 88
+                message = f"Block {completed}/{total}"
+                if stage != "translating":
+                    message = f"Fallback translation {completed}/{total}"
+                logger.debug(
+                    "Task %s: chunk %d/%d took %.2fs (cache hits: %d)",
+                    task_id, completed, total, time.monotonic() - chunk_start,
+                    self._cache_hits - hits_before,
+                )
+                await on_progress(stage, percent, message)
+
+        tasks = [
+            asyncio.create_task(translate_one(index, chunk))
+            for index, chunk in enumerate(chunks)
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        await task_state.check_cancelled(task_id)
         logger.info(
             "Task %s: stage %s: %d units in %.1fs wall (cache hits: %d, "
             "LLM calls: %d, strict retries: %d, LLM time: %.1fs)",
-            task_id, stage, total, time.monotonic() - wall_start,
+            task_id, stage, self._units, time.monotonic() - wall_start,
             self._cache_hits, self._llm_calls, self._strict_retries, self._llm_seconds,
         )
         # A None left here would ship an untranslated block silently; fail loud.
@@ -503,6 +534,7 @@ class TranslationEngine:
     ) -> list[str]:
         """Translate one cacheable unit: cache lookup -> LLM call -> on marker
         loss, bisect a multi-block chunk and translate the halves."""
+        self._units += 1
         cache_key = hashlib.sha256(
             f"{self.provider.provider_id}|{model_id}|{target_language}|{chunk.text}".encode()
         ).hexdigest()
@@ -557,10 +589,11 @@ class TranslationEngine:
     ) -> list[str]:
         context = self._chunk_context(glossary, strict)
         llm_start = time.monotonic()
-        raw = await self.provider.translate(chunk.text, language, model_id, context)
+        completion = await self.provider.translate(chunk.text, language, model_id, context)
         self._llm_seconds += time.monotonic() - llm_start
         self._llm_calls += 1
-        self._account_usage(model_id)
+        self._account_usage(completion.usage, model_id)
+        raw = completion.text
         parts = chunk.split_translation(raw)
         if parts is None or not self._valid_parts(chunk, parts):
             if not strict:
@@ -616,8 +649,7 @@ class TranslationEngine:
                 out.append(Segment(text=text, translatable=True, kind="text"))
         return out
 
-    def _account_usage(self, model_id: str) -> None:
-        usage = self.provider.consume_usage()
+    def _account_usage(self, usage: dict[str, int], model_id: str) -> None:
         self._usage["prompt_tokens"] += usage.get("prompt_tokens", 0)
         self._usage["completion_tokens"] += usage.get("completion_tokens", 0)
         try:
