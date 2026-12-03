@@ -175,6 +175,8 @@ TRANSLATION_PROVIDER_OPENAI_BASE_URL=https://api.openai.com/v1
 # TRANSLATION_PROVIDER_OPENAI_MODELS=gpt-4o-mini,gpt-4o
 # необязательно — цены USD за 1M токенов (input:output), для оценки стоимости:
 # TRANSLATION_PROVIDER_OPENAI_PRICES=gpt-4o-mini:0.15:0.60
+# необязательно — дополнительные поля тела запроса (JSON-объект); для GLM отключает фазу размышлений и сильно ускоряет перевод:
+# TRANSLATION_PROVIDER_OPENAI_EXTRA_BODY='{"thinking":{"type":"disabled"}}'
 ```
 
 Несколько провайдеров: `TRANSLATION_PROVIDERS=openai,deepseek` + блоки `TRANSLATION_PROVIDER_DEEPSEEK_*`. Цены указывайте вручную — если их нет, UI честно покажет «оценка недоступна».
