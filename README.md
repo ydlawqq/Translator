@@ -181,7 +181,7 @@ TRANSLATION_PROVIDER_OPENAI_BASE_URL=https://api.openai.com/v1
 
 Несколько провайдеров: `TRANSLATION_PROVIDERS=openai,deepseek` + блоки `TRANSLATION_PROVIDER_DEEPSEEK_*`. Цены указывайте вручную — если их нет, UI честно покажет «оценка недоступна».
 
-**Прочее**: `DATABASE_URL`, `REDIS_URL` (в Docker значения по умолчанию подходят), `STORAGE_TYPE=local` + `STORAGE_PATH=/data/storage`. API-ключи живут только на backend и никогда не передаются во frontend.
+**Прочее**: `DATABASE_URL`, `REDIS_URL` (в Docker значения по умолчанию подходят), `STORAGE_TYPE=local` + `STORAGE_PATH=/data/storage`, `TRANSLATION_CONCURRENCY` (параллельные LLM-вызовы одной задачи перевода, по умолчанию 4). API-ключи живут только на backend и никогда не передаются во frontend.
 
 ## Архитектура
 
