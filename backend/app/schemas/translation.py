@@ -9,6 +9,8 @@ from app.schemas.common import SUPPORTED_LANGUAGES
 
 TranslationMode = Literal["auto", "latex", "pdf"]
 
+DEFAULT_MAX_BLOCKS_PER_CALL = 12
+
 
 class PricingInfo(BaseModel):
     input_per_1m: float  # USD per 1M input tokens
@@ -68,7 +70,7 @@ class TranslationSettings(BaseModel):
     mode: TranslationMode = "auto"
     chunk_char_limit: int = Field(default=6000, ge=500, le=24000)
     keep_glossary: bool = True
-    max_blocks_per_call: int = 1
+    max_blocks_per_call: int = Field(default=DEFAULT_MAX_BLOCKS_PER_CALL, ge=1)
 
 
 class TranslationCreateRequest(BaseModel):

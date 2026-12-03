@@ -13,12 +13,15 @@ from typing import Any
 import pytest
 
 from app.core.storage import LocalStorage
+from app.processing.latex_segmenter import segment_latex
 from app.schemas.translation import EstimateCostResponse, ModelInfo
 from app.translation.engine import (
     ArxivUnavailableError,
     PaperNotFoundError,
     TranslationEngine,
     TranslationEngineError,
+    _Chunk,
+    _split_chunk,
     estimate_document_cost,
 )
 from app.translation.providers.base import TranslationModelProvider
@@ -94,6 +97,15 @@ class FakeProvider(TranslationModelProvider):
                 out.append(text[i])
                 i += 1
             return "[RU] " + "".join(out)
+        if text.startswith("⟦B"):
+            # Multi-block prompt: the answer must keep the ⟦B<k>⟧ structure.
+            out = []
+            for block in text.split("\n\n"):
+                marker, _, body = block.partition(" ")
+                out.append(f"{marker} [RU] {body}")
+                if self.inject_breakage and "attention mechanisms" in body:
+                    out[-1] += " \\undefinedbreakagecommand{x}"
+            return "\n\n".join(out)
         translated = "[RU] " + text
         if self.inject_breakage and "attention mechanisms" in text:
             translated += " \\undefinedbreakagecommand{x}"
@@ -113,6 +125,23 @@ class FakeProvider(TranslationModelProvider):
         if not prices or prices[0] is None or prices[1] is None:
             return None
         return input_tokens / 1e6 * prices[0] + output_tokens / 1e6 * prices[1]
+
+
+@dataclass
+class MarkerOnlyBreakProvider(FakeProvider):
+    """Breaks the translation ONLY when the prompt carries ⟦B<k>⟧ markers."""
+
+    request_texts: list = field(default_factory=list)
+
+    async def translate(
+        self, text: str, target_language: str, model_id: str, context: str = ""
+    ) -> str:
+        self.translate_calls += 1
+        self._last_usage = dict(self.usage_per_call)
+        self.request_texts.append(text)
+        if "⟦B" in text:
+            return "[RU] markers dropped"
+        return "[RU] " + text
 
 
 class FakeArxiv:
@@ -300,7 +329,7 @@ async def test_cancellation_between_chunks(queue, latex_source, storage) -> None
     provider.translate = translate_then_cancel  # type: ignore[method-assign]
     engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
     with pytest.raises(TaskCancelled):
-        await _run(engine, task_id="t-cancel")
+        await _run(engine, task_id="t-cancel", settings={"max_blocks_per_call": 1})
 
 
 async def test_budget_exceeded_fails(queue, latex_source, storage) -> None:
@@ -322,8 +351,54 @@ async def test_placeholder_loss_retries_then_fails(queue, latex_source, storage)
     provider = FakeProvider(break_placeholders=True)
     engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
     with pytest.raises(TranslationEngineError, match="placeholder"):
-        await _run(engine, task_id="t-broken")
+        await _run(engine, task_id="t-broken", settings={"max_blocks_per_call": 1})
     assert provider.translate_calls == 2, "exactly one strict retry after failure"
+
+
+async def test_marker_loss_bisects_into_single_blocks(queue, latex_source, storage) -> None:
+    provider = MarkerOnlyBreakProvider()
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    result, _ = await _run(engine, task_id="t-bisect")
+    assert result.mode == "latex"
+
+    expected_blocks = sum(1 for s in segment_latex(TINY_TEX) if s.translatable)
+    multi = [t for t in provider.request_texts if "⟦B" in t]
+    single = [t for t in provider.request_texts if "⟦B" not in t]
+    assert multi, "default grouping must attempt a multi-block request first"
+    assert len(single) == expected_blocks, "all translated work must be single-block calls"
+
+    import pymupdf
+
+    stored = storage.read_bytes(result.file_path.split("/"))
+    with pymupdf.open(stream=stored, filetype="pdf") as doc:
+        text = "".join(page.get_text() for page in doc)
+    assert text.count("[RU]") == expected_blocks
+    assert "⟦" not in text
+
+
+def test_split_chunk_odd_and_even() -> None:
+    def chunk_of(n: int) -> _Chunk:
+        return _Chunk(
+            texts=[f"text-{i}" for i in range(n)],
+            mappings=[{f"M{i}": "x"} for i in range(n)],
+        )
+
+    for n in (2, 3, 5, 12):
+        left, right = _split_chunk(chunk_of(n))
+        mid = n // 2
+        assert left.texts == [f"text-{i}" for i in range(mid)]
+        assert right.texts == [f"text-{i}" for i in range(mid, n)]
+        assert left.mappings == [{f"M{i}": "x"} for i in range(mid)]
+        assert right.mappings == [{f"M{i}": "x"} for i in range(mid, n)]
+        assert left.required_tokens == [f"M{i}" for i in range(mid)] + (
+            [f"⟦B{k}⟧" for k in range(1, mid + 1)] if mid > 1 else []
+        )
+        assert right.required_tokens == [f"M{i}" for i in range(mid, n)] + (
+            [f"⟦B{k}⟧" for k in range(1, n - mid + 1)] if n - mid > 1 else []
+        )
+    single_left, single_right = _split_chunk(chunk_of(3))
+    assert single_left.split_translation("first") == ["first"]
+    assert single_right.split_translation("⟦B1⟧ a ⟦B2⟧ b") == ["a", "b"]
 
 
 async def test_latex_compile_failure_falls_back_to_pdf_mode(

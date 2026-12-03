@@ -9,12 +9,18 @@ import json
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from app.core.config import TranslationProviderConfig
 from app.core.storage import LocalStorage
 from app.db.models.translation import TranslationResult, TranslationTask
 from app.llm.openai_compat import LLMConnectionError
-from app.schemas.translation import EstimateCostResponse
+from app.schemas.translation import (
+    DEFAULT_MAX_BLOCKS_PER_CALL,
+    EstimateCostResponse,
+    TranslationCreateRequest,
+    TranslationSettings,
+)
 from app.translation.providers.registry import ProviderRegistry
 
 
@@ -100,6 +106,29 @@ async def _create_task(client, arxiv_id="2401.12345", language="ru", model_id="p
     response = await client.post("/api/translations", json=payload)
     assert response.status_code == 202, response.text
     return response.json()
+
+
+class TestSettingsContract:
+    def test_max_blocks_per_call_defaults_to_12(self) -> None:
+        request = TranslationCreateRequest.model_validate(
+            {"arxiv_id": "2401.12345", "target_language": "ru", "model_id": "prov/m1"}
+        )
+        assert request.settings is not None
+        assert request.settings.max_blocks_per_call == DEFAULT_MAX_BLOCKS_PER_CALL
+        assert TranslationSettings().max_blocks_per_call == DEFAULT_MAX_BLOCKS_PER_CALL
+
+    def test_zero_max_blocks_per_call_rejected(self) -> None:
+        with pytest.raises(ValidationError):
+            TranslationSettings(max_blocks_per_call=0)
+        with pytest.raises(ValidationError):
+            TranslationCreateRequest.model_validate(
+                {
+                    "arxiv_id": "2401.12345",
+                    "target_language": "ru",
+                    "model_id": "prov/m1",
+                    "settings": {"max_blocks_per_call": 0},
+                }
+            )
 
 
 class TestCatalogue:

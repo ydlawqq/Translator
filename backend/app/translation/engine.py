@@ -41,7 +41,7 @@ from app.processing.pdf_extract import extract_text
 from app.processing.pdf_generate import render_pdf
 from app.processing.source_unpack import SourceUnpackError, find_main_tex, unpack_source
 from app.schemas.common import SUPPORTED_LANGUAGES
-from app.schemas.translation import EstimateCostResponse
+from app.schemas.translation import DEFAULT_MAX_BLOCKS_PER_CALL, EstimateCostResponse
 from app.translation.providers.base import ProviderError, TranslationModelProvider
 from app.worker import queue as taskqueue
 from app.worker import task_state
@@ -68,6 +68,10 @@ class PaperNotFoundError(TranslationEngineError):
 
 class ArxivUnavailableError(TranslationEngineError):
     pass
+
+
+class IncompleteTranslation(TranslationEngineError):
+    """Marker validation failed after the strict retry; bisectable when multi-block."""
 
 
 @dataclass
@@ -109,6 +113,16 @@ class _Chunk:
         if len(parts) != len(self.texts) or any(not p for p in parts):
             return None
         return parts
+
+
+def _split_chunk(chunk: _Chunk) -> tuple[_Chunk, _Chunk]:
+    """Halve a chunk for marker-loss bisection (n=3 -> 1+2), keeping the
+    text<->mapping pairing and document order."""
+    mid = len(chunk.texts) // 2
+    return (
+        _Chunk(texts=chunk.texts[:mid], mappings=chunk.mappings[:mid]),
+        _Chunk(texts=chunk.texts[mid:], mappings=chunk.mappings[mid:]),
+    )
 
 
 @dataclass
@@ -156,7 +170,8 @@ class TranslationEngine:
         self._usage = {"prompt_tokens": 0, "completion_tokens": 0}
         self._cost = 0.0
         self._cost_known = True
-        # Per-_translate_chunks-invocation LLM accounting, reset at each call.
+        # Per-_translate_chunks-invocation accounting, reset at each call.
+        self._cache_hits = 0
         self._llm_calls = 0
         self._strict_retries = 0
         self._llm_seconds = 0.0
@@ -190,7 +205,7 @@ class TranslationEngine:
         settings = settings or {}
         language = _language_name(target_language)
         chunk_char_limit = int(settings.get("chunk_char_limit") or DEFAULT_CHUNK_CHAR_LIMIT)
-        max_blocks = max(1, int(settings.get("max_blocks_per_call") or 1))
+        max_blocks = max(1, int(settings.get("max_blocks_per_call") or DEFAULT_MAX_BLOCKS_PER_CALL))
         keep_glossary = bool(settings.get("keep_glossary", True))
 
         # download ---------------------------------------------------------
@@ -441,7 +456,7 @@ class TranslationEngine:
         stage: str = "translating",
     ) -> None:
         total = len(chunks)
-        cache_hits = 0
+        self._cache_hits = 0
         self._llm_calls = 0
         self._strict_retries = 0
         self._llm_seconds = 0.0
@@ -454,47 +469,73 @@ class TranslationEngine:
                 message = f"Fallback translation {index + 1}/{total}"
 
             chunk_start = time.monotonic()
-            cache_key = hashlib.sha256(
-                f"{self.provider.provider_id}|{model_id}|{target_language}|{chunk.text}".encode()
-            ).hexdigest()
-            parts: list[str] | None = None
-            cached = await taskqueue.cache_get(cache_key)
-            if cached:
-                try:
-                    loaded = json.loads(cached)
-                    if isinstance(loaded, list) and self._valid_parts(chunk, loaded):
-                        parts = loaded
-                except json.JSONDecodeError:
-                    logger.warning("Corrupt cache entry %s ignored", cache_key[:12])
-
-            cache_hit = parts is not None
-            if cache_hit:
-                cache_hits += 1
-            else:
-                parts = await self._translate_chunk_once(
-                    chunk, language, model_id, glossary, strict=False
-                )
-                await taskqueue.cache_set(cache_key, json.dumps(parts, ensure_ascii=False))
-
+            hits_before = self._cache_hits
+            parts = await self._translate_unit(
+                chunk, language, target_language, model_id, glossary
+            )
             self._enforce_budget(budget_limit_usd)
             for local, part in enumerate(parts):
                 global_index = sum(len(c.texts) for c in chunks[:index]) + local
                 translated[global_index] = part
             logger.debug(
-                "Task %s: chunk %d/%d took %.2fs (%s)",
+                "Task %s: chunk %d/%d took %.2fs (cache hits: %d)",
                 task_id, index + 1, total, time.monotonic() - chunk_start,
-                "cache hit" if cache_hit else "llm call",
+                self._cache_hits - hits_before,
             )
             await on_progress(stage, percent, message)
         logger.info(
-            "Task %s: stage %s: %d chunks in %.1fs wall (cache hits: %d, "
+            "Task %s: stage %s: %d units in %.1fs wall (cache hits: %d, "
             "LLM calls: %d, strict retries: %d, LLM time: %.1fs)",
             task_id, stage, total, time.monotonic() - wall_start,
-            cache_hits, self._llm_calls, self._strict_retries, self._llm_seconds,
+            self._cache_hits, self._llm_calls, self._strict_retries, self._llm_seconds,
         )
         # A None left here would ship an untranslated block silently; fail loud.
         if any(t is None for t in translated):
             raise TranslationEngineError("Internal error: some blocks were not translated")
+
+    async def _translate_unit(
+        self,
+        chunk: _Chunk,
+        language: str,
+        target_language: str,
+        model_id: str,
+        glossary: dict[str, str],
+    ) -> list[str]:
+        """Translate one cacheable unit: cache lookup -> LLM call -> on marker
+        loss, bisect a multi-block chunk and translate the halves."""
+        cache_key = hashlib.sha256(
+            f"{self.provider.provider_id}|{model_id}|{target_language}|{chunk.text}".encode()
+        ).hexdigest()
+        cached = await taskqueue.cache_get(cache_key)
+        parts: list[str] | None = None
+        if cached:
+            try:
+                loaded = json.loads(cached)
+                if isinstance(loaded, list) and self._valid_parts(chunk, loaded):
+                    parts = loaded
+            except json.JSONDecodeError:
+                logger.warning("Corrupt cache entry %s ignored", cache_key[:12])
+        if parts is not None:
+            self._cache_hits += 1
+            return parts
+        try:
+            parts = await self._translate_chunk_once(
+                chunk, language, model_id, glossary, strict=False
+            )
+        except IncompleteTranslation:
+            if len(chunk.texts) == 1:
+                raise
+            logger.info(
+                "Chunk with %d blocks lost markers after the strict retry; translating halves",
+                len(chunk.texts),
+            )
+            left, right = _split_chunk(chunk)
+            return (
+                await self._translate_unit(left, language, target_language, model_id, glossary)
+                + await self._translate_unit(right, language, target_language, model_id, glossary)
+            )
+        await taskqueue.cache_set(cache_key, json.dumps(parts, ensure_ascii=False))
+        return parts
 
     def _valid_parts(self, chunk: _Chunk, parts: list[Any]) -> bool:
         if len(parts) != len(chunk.texts):
@@ -532,7 +573,7 @@ class TranslationEngine:
             detail = (
                 f"({', '.join(missing[:5])})" if missing else "(structure or block markers)"
             )
-            raise TranslationEngineError(
+            raise IncompleteTranslation(
                 "Translation incomplete: the model dropped required placeholder "
                 f"tokens {detail}. Please retry or choose another model."
             )
