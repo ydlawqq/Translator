@@ -285,3 +285,18 @@ def test_math_envs_protected(env: str) -> None:
     assert "".join(s.text for s in segments) == source
     assert all("a & b" not in s.text for s in segments if s.translatable)
     assert any(s.translatable and "Before text." in s.text for s in segments)
+
+
+def test_bibliography_is_not_translated() -> None:
+    source = (
+        "See the references.\n"
+        "\\begin{thebibliography}{9}\n"
+        "\\bibitem{a} A. Author, \\textit{A title}, 2020.\n"
+        "\\end{thebibliography}\n"
+        "After the references."
+    )
+    segments = segment_latex(source)
+    assert "".join(s.text for s in segments) == source
+    protected = "".join(s.text for s in segments if not s.translatable)
+    assert "\\bibitem{a} A. Author, \\textit{A title}, 2020." in protected
+    assert any(s.translatable and "After the references." in s.text for s in segments)

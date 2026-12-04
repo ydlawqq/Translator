@@ -6,7 +6,7 @@ segments so translations can be rebuilt into a compilable document.
 Core properties (tested):
 - `segment_latex` + `rebuild_latex` roundtrip exactly on identity.
 - Protected: comments, math ($..$, $$..$$, \\(..\\), \\[..\\], math environments),
-  verbatim/listings/minted environments, \\verb, non-text commands with their
+  the bibliography (thebibliography), verbatim/listings/minted environments, \\verb, non-text commands with their
   arguments (\\ref, \\cite, \\label, \\url, \\usepackage, ...), URLs/DOIs.
 - Translatable: prose, sectioning/formatting command arguments (the command
   stays inline in the segment; the LLM prompt demands preserving commands).
@@ -36,6 +36,9 @@ _MATH_ENVS = frozenset(
 _VERBATIM_ENVS = frozenset(
     {"verbatim", "verbatim*", "lstlisting", "minted", "alltt", "filecontents", "filecontents*"}
 )
+# Passed through verbatim like math: references keep their original language,
+# and class-specific bibliography macros (revtex \bibfield) break when translated.
+_UNTRANSLATED_ENVS = frozenset({"thebibliography"})
 
 # name -> number of mandatory brace-group arguments that stay untranslated.
 # Formatting/text commands (\textbf, \section, \caption, \footnote, ...) are
@@ -365,7 +368,7 @@ class _Scanner:
             return
         if env == "document":
             self.in_document = True
-        if env in _MATH_ENVS:
+        if env in _MATH_ENVS or env in _UNTRANSLATED_ENVS:
             upto = _find_env_end(s, group_end, env, nest=True)
             if upto < 0:
                 upto = end

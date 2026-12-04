@@ -66,6 +66,18 @@ We compute the loss function with gradient descent.
 \end{document}
 """
 
+BIB_TEX = r"""\documentclass{article}
+\begin{document}
+The transformer uses attention mechanisms.
+
+\begin{thebibliography}{1}
+\bibitem{vaswani2017} A. Vaswani et al., \textit{Attention is all you need}, 2017.
+\end{thebibliography}
+
+We compute the loss function with gradient descent.
+\end{document}
+"""
+
 
 def make_tar_gz(entries: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
@@ -237,6 +249,13 @@ def make_concurrency_pdf_bytes() -> bytes:
     )
 
 
+def _pdf_text(storage: LocalStorage, file_path: str) -> str:
+    import pymupdf
+
+    with pymupdf.open(stream=storage.read_bytes(file_path.split("/")), filetype="pdf") as doc:
+        return "".join(page.get_text() for page in doc)
+
+
 @pytest.fixture
 def queue(monkeypatch: pytest.MonkeyPatch) -> InMemoryQueue:
     q = InMemoryQueue()
@@ -403,11 +422,7 @@ async def test_marker_loss_bisects_into_single_blocks(queue, latex_source, stora
     assert multi, "default grouping must attempt a multi-block request first"
     assert len(single) == expected_blocks, "all translated work must be single-block calls"
 
-    import pymupdf
-
-    stored = storage.read_bytes(result.file_path.split("/"))
-    with pymupdf.open(stream=stored, filetype="pdf") as doc:
-        text = "".join(page.get_text() for page in doc)
+    text = _pdf_text(storage, result.file_path)
     assert text.count("[RU]") == expected_blocks
     assert "⟦" not in text
 
@@ -591,11 +606,7 @@ async def test_results_placed_in_document_order(queue, storage) -> None:
     )
     assert result.mode == "pdf"
 
-    import pymupdf
-
-    stored = storage.read_bytes(result.file_path.split("/"))
-    with pymupdf.open(stream=stored, filetype="pdf") as doc:
-        text = "".join(page.get_text() for page in doc)
+    text = _pdf_text(storage, result.file_path)
     assert text.index("[RU] Introduction") < text.index("[RU] The transformer")
     assert text.index("[RU] The transformer") < text.index("[RU] Method")
     assert text.index("[RU] Method") < text.index("[RU] We compute")
@@ -700,9 +711,20 @@ async def test_placeholder_creation_order_does_not_fail_translation(queue, stora
     assert result.mode == "latex"
     assert provider.translate_calls == 1, "a faithful answer needs no strict retry or bisection"
 
-    import pymupdf
-
-    stored = storage.read_bytes(result.file_path.split("/"))
-    with pymupdf.open(stream=stored, filetype="pdf") as doc:
-        text = "".join(page.get_text() for page in doc)
+    text = _pdf_text(storage, result.file_path)
     assert "2401.12345" in text
+
+
+async def test_bibliography_keeps_original_language(queue, storage) -> None:
+    """Regression: reference entries were sent to the model and came back
+    translated, which breaks class-specific bibliography macros."""
+    source = make_tar_gz({"src/main.tex": BIB_TEX.encode()})
+    provider = FakeProvider()
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=source))
+    result, _ = await _run(engine, task_id="t-bib")
+    assert result.mode == "latex"
+
+    text = _pdf_text(storage, result.file_path)
+    assert "A. Vaswani et al." in text
+    assert "[RU] A. Vaswani" not in text
+    assert text.count("[RU]") == sum(1 for s in segment_latex(BIB_TEX) if s.translatable)
