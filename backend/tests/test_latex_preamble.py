@@ -14,8 +14,9 @@ def test_injects_fontenc_and_babel_after_documentclass(tmp_path: Path) -> None:
     assert ensure_babel_support(tex, "ru") is True
     patched = tex.read_text(encoding="utf-8")
     assert patched.index("\\documentclass{article}") < patched.index("\\usepackage[T2A]{fontenc}")
-    assert patched.index("\\usepackage[T2A]{fontenc}") < patched.index("\\usepackage[russian]{babel}")
-    assert patched.count("\\usepackage[russian]{babel}") == 1
+    # our own babel line stays out of the citation/reference machinery
+    assert patched.index("\\usepackage[T2A]{fontenc}") < patched.index("\\usepackage[russian,safe=ref]{babel}")
+    assert patched.count("\\usepackage[russian,safe=ref]{babel}") == 1
 
 
 def test_indented_documentclass_is_found(tmp_path: Path) -> None:
@@ -95,4 +96,12 @@ def test_latin_language_uses_t1(tmp_path: Path) -> None:
     assert ensure_babel_support(tex, "de") is True
     patched = tex.read_text(encoding="utf-8")
     assert "\\usepackage[T1]{fontenc}" in patched
-    assert "\\usepackage[ngerman]{babel}" in patched
+    assert "\\usepackage[ngerman,safe=ref]{babel}" in patched
+
+
+def test_with_babel_false_sets_up_fontenc_only(tmp_path: Path) -> None:
+    tex = _write(tmp_path, "\\documentclass{article}\n\\begin{document}\nПривет\n\\end{document}\n")
+    assert ensure_babel_support(tex, "ru", with_babel=False) is True
+    patched = tex.read_text(encoding="utf-8")
+    assert "{babel}" not in patched
+    assert "\\usepackage[T2A]{fontenc}" in patched

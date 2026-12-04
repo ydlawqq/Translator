@@ -319,18 +319,9 @@ class TranslationEngine:
             if mode == "latex":
                 final_segments = self._rebuild_segments(segments, items, translated_items)
                 translated_source = rebuild_latex(final_segments)
-                main_tex.write_text(translated_source, encoding="utf-8")
-                injected = await asyncio.to_thread(
-                    ensure_babel_support, main_tex, target_language
-                )
-                if injected:
-                    logger.info(
-                        "Task %s: injected babel/fontenc (%s) for translated output",
-                        task_id, target_language,
-                    )
                 try:
-                    pdf_bytes = await asyncio.to_thread(
-                        compile_pdf, workdir, main_tex, 180
+                    pdf_bytes, status_note = await self._compile_latex(
+                        task_id, workdir, main_tex, translated_source, target_language
                     )
                 except LatexBuildError as exc:
                     logger.warning(
@@ -390,6 +381,45 @@ class TranslationEngine:
             )
         finally:
             await asyncio.to_thread(shutil.rmtree, workdir, ignore_errors=True)
+
+    async def _compile_latex(
+        self,
+        task_id: str,
+        workdir: Path,
+        main_tex: Path,
+        translated_source: str,
+        target_language: str,
+    ) -> tuple[bytes, str | None]:
+        """Compile the translated document into PDF bytes.
+
+        babel keeps the layout features of the original but can collide with
+        a document class or package; when that happens the document is
+        compiled once more with the font encoding alone (captions then keep
+        their English wording) and the returned note says so. Raises
+        LatexBuildError when the document compiles neither way.
+        """
+        main_tex.write_text(translated_source, encoding="utf-8")
+        injected = await asyncio.to_thread(ensure_babel_support, main_tex, target_language)
+        if injected:
+            logger.info(
+                "Task %s: injected babel/fontenc (%s) for translated output",
+                task_id, target_language,
+            )
+        try:
+            return await asyncio.to_thread(compile_pdf, workdir, main_tex, 180), None
+        except LatexBuildError as exc:
+            if not injected:
+                raise
+            logger.warning(
+                "Task %s: compile failed with babel, retrying with fontenc only: %s",
+                task_id, exc,
+            )
+            main_tex.write_text(translated_source, encoding="utf-8")
+            await asyncio.to_thread(
+                ensure_babel_support, main_tex, target_language, with_babel=False
+            )
+            pdf = await asyncio.to_thread(compile_pdf, workdir, main_tex, 180)
+            return pdf, "Compiled without babel: figure and table captions keep their English wording"
 
     # ------------------------------------------------------------ stages
 

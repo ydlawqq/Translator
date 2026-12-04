@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from app.core.storage import LocalStorage
+from app.processing.latex_build import LatexBuildError
 from app.processing.latex_segmenter import segment_latex
 from app.schemas.translation import EstimateCostResponse, ModelInfo
 from app.translation.engine import (
@@ -728,3 +729,63 @@ async def test_bibliography_keeps_original_language(queue, storage) -> None:
     assert "A. Vaswani et al." in text
     assert "[RU] A. Vaswani" not in text
     assert text.count("[RU]") == sum(1 for s in segment_latex(BIB_TEX) if s.translatable)
+
+
+# A citation package that reads labels as numbers, like citesort.sty: babel's
+# default redefinitions of the citation macros make it read a non-number.
+CITE_STANDIN_STY = r"""\newcount\test@citetemp
+\makeatletter
+\def\@citex[#1]#2{%
+  \@ifundefined{b@#2}{\@cite{{\bf ?}}{#1}}{%
+    \test@citetemp\number\csname b@#2\endcsname\relax
+    \@cite{\csname b@#2\endcsname}{#1}}}
+\makeatother
+"""
+CITESORT_TEX = r"""\documentclass{article}
+\usepackage{testcite}
+\begin{document}
+The transformer uses attention mechanisms \cite{vaswani2017}.
+
+\begin{thebibliography}{1}
+\bibitem{vaswani2017} A. Vaswani et al., 2017.
+\end{thebibliography}
+\end{document}
+"""
+
+
+async def test_citation_package_conflict_still_compiles_latex(queue, storage) -> None:
+    """Regression: babel's default citation redefinitions broke such documents
+    and the translation lost its layout in the plain-PDF fallback."""
+    # the class/package files sit next to main.tex, as in real arXiv sources
+    source = make_tar_gz(
+        {"main.tex": CITESORT_TEX.encode(), "testcite.sty": CITE_STANDIN_STY.encode()}
+    )
+    provider = FakeProvider()
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=source))
+    result, _ = await _run(engine, task_id="t-cite-conflict")
+    assert result.mode == "latex"
+    assert result.status_message is None
+
+
+async def test_compile_retries_without_babel_and_reports_it(
+    queue, latex_source, storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.translation.engine as engine_module
+
+    real_compile = engine_module.compile_pdf
+    compiles: list[tuple[bool, bool]] = []
+
+    def compile_rejecting_babel(tex_dir, main_tex, timeout=180):
+        text = main_tex.read_text(encoding="utf-8")
+        compiles.append(("{babel}" in text, "{fontenc}" in text))
+        if "{babel}" in text:
+            raise LatexBuildError("simulated babel conflict")
+        return real_compile(tex_dir, main_tex, timeout)
+
+    monkeypatch.setattr(engine_module, "compile_pdf", compile_rejecting_babel)
+    provider = FakeProvider()
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=latex_source))
+    result, _ = await _run(engine, task_id="t-no-babel")
+    assert result.mode == "latex"
+    assert compiles == [(True, True), (False, True)]
+    assert "without babel" in (result.status_message or "")

@@ -26,11 +26,17 @@ _FONTENC_RE = re.compile(r"^.*\\usepackage\[([^\]]*)\]\{fontenc\}", re.MULTILINE
 _DOCCLASS_RE = re.compile(r"^[ \t]*\\documentclass.*$", re.MULTILINE)
 
 
-def ensure_babel_support(main_tex: Path, language_code: str) -> bool:
+def ensure_babel_support(
+    main_tex: Path, language_code: str, *, with_babel: bool = True
+) -> bool:
     """Patch `main_tex` in place for non-English output; returns True if changed.
 
     Babel options are order-sensitive: the last option is the document's
-    primary language, so the target language is appended last.
+    primary language, so the target language is appended last. Babel we
+    inject ourselves carries `safe=ref`: its default redefinitions of the
+    citation and reference macros break packages that read citation labels
+    as numbers (citesort and the like). `with_babel=False` sets up only the
+    font encoding, for documents that will not compile with babel at all.
     """
     babel = _CYRILLIC_BABEL.get(language_code) or _LATIN_BABEL.get(language_code)
     if language_code == "en" or babel is None:
@@ -39,15 +45,16 @@ def ensure_babel_support(main_tex: Path, language_code: str) -> bool:
     src = main_tex.read_text(encoding="utf-8", errors="replace")
     original = src
 
-    m = _BABEL_RE.search(src)
-    if m is None:
-        _inject(src, main_tex, [f"\\usepackage[{babel}]{{babel}}"])
-        src = main_tex.read_text(encoding="utf-8")
-    else:
-        options = [o.strip() for o in (m.group(1) or "").split(",") if o.strip()]
-        if babel not in options:
-            options.append(babel)
-            _replace_option_line(src, main_tex, _BABEL_RE, options)
+    if with_babel:
+        m = _BABEL_RE.search(src)
+        if m is None:
+            _inject(src, main_tex, [f"\\usepackage[{babel},safe=ref]{{babel}}"])
+            src = main_tex.read_text(encoding="utf-8")
+        else:
+            options = [o.strip() for o in (m.group(1) or "").split(",") if o.strip()]
+            if babel not in options:
+                options.append(babel)
+                _replace_option_line(src, main_tex, _BABEL_RE, options)
 
     src = main_tex.read_text(encoding="utf-8")
     m = _FONTENC_RE.search(src)
