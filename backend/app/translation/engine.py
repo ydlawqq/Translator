@@ -14,7 +14,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 import shutil
 import tempfile
 import time
@@ -35,7 +34,7 @@ from app.processing.latex_segmenter import (
     rebuild_latex,
     restore_placeholders,
     segment_latex,
-    tokens_in_order,
+    missing_tokens,
 )
 from app.processing.pdf_extract import extract_text
 from app.processing.pdf_generate import render_pdf
@@ -56,8 +55,6 @@ ProgressCallback = Callable[[str, int, str | None], Awaitable[None]]
 
 DEFAULT_CHUNK_CHAR_LIMIT = 6000
 TOKENS_PER_CHAR = 3.5
-MARKER_RE = re.compile("\u27e6B\\d+\u27e7\\s*")
-REQUIRED_TOKEN_RE = re.compile("\u27e6[A-Z]\\d+\u27e7")
 MAX_GLOSSARY_CHARS = 4000
 MAX_FALLBACK_BLOCKS = 400
 
@@ -108,13 +105,28 @@ class _Chunk:
 
     def split_translation(self, raw: str) -> list[str] | None:
         """Split the translated chunk back into per-segment strings, or None
-        when the structure (markers) did not survive."""
+        when the ⟦B<k>⟧ markers did not survive (missing, duplicated or
+        reordered). Blocks are matched by marker label, and anything before
+        the first marker (a model preamble) is dropped."""
         if len(self.texts) == 1:
             return [raw.strip()]
-        parts = [p.strip() for p in MARKER_RE.split(raw)]
-        if parts and parts[0] == "":
-            parts = parts[1:]
-        if len(parts) != len(self.texts) or any(not p for p in parts):
+        markers = [
+            f"{PLACEHOLDER_OPEN}B{k}{PLACEHOLDER_CLOSE}"
+            for k in range(1, len(self.texts) + 1)
+        ]
+        starts: list[int] = []
+        for marker in markers:
+            if raw.count(marker) != 1:
+                return None
+            starts.append(raw.index(marker))
+        if starts != sorted(starts):
+            return None
+        ends = starts[1:] + [len(raw)]
+        parts = [
+            raw[start + len(marker):end].strip()
+            for marker, start, end in zip(markers, starts, ends)
+        ]
+        if any(not p for p in parts):
             return None
         return parts
 
@@ -575,7 +587,7 @@ class TranslationEngine:
         for part, mapping in zip(parts, chunk.mappings):
             if not isinstance(part, str) or not part.strip():
                 return False
-            if tokens_in_order(part, list(mapping)):
+            if missing_tokens(part, list(mapping)):
                 return False
         return True
 
@@ -602,7 +614,7 @@ class TranslationEngine:
                 return await self._translate_chunk_once(
                     chunk, language, model_id, glossary, strict=True
                 )
-            missing = tokens_in_order(raw, chunk.required_tokens)
+            missing = missing_tokens(raw, chunk.required_tokens)
             detail = (
                 f"({', '.join(missing[:5])})" if missing else "(structure or block markers)"
             )

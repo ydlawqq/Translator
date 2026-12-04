@@ -510,18 +510,13 @@ def restore_placeholders(text: str, mapping: dict[str, str]) -> str:
     return text
 
 
-def tokens_in_order(text: str, tokens: list[str]) -> list[str]:
-    """Return tokens missing from `text` or out of original order.
+def missing_tokens(text: str, tokens: list[str]) -> list[str]:
+    """Return the placeholder tokens absent from `text`: the engine's
+    completeness check on every translated block.
 
-    The engine uses this as the completeness check on every translated block:
-    a model answer that dropped or reordered \u27e6...\u27e7 tokens is rejected.
+    Order is deliberately not checked: `restore_placeholders` maps each token
+    to its own original, so a translation may reorder placeholders (target
+    language syntax), and `mask_translatable` creates URL/DOI/email tokens in
+    a second pass, which makes mapping order differ from text order.
     """
-    position = 0
-    missing: list[str] = []
-    for token in tokens:
-        found = text.find(token, position)
-        if found < 0:
-            missing.append(token)
-        else:
-            position = found + len(token)
-    return missing
+    return [token for token in tokens if token not in text]

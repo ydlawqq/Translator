@@ -7,6 +7,7 @@ from app.processing.latex_segmenter import (
     PLACEHOLDER_RE,
     Segment,
     mask_translatable,
+    missing_tokens,
     rebuild_latex,
     restore_placeholders,
     segment_latex,
@@ -263,6 +264,18 @@ def test_placeholder_re_match() -> None:
     # mask output never produces B-class (block marker) tokens
     _, mapping = mask_translatable("see $x^2$ and \\cite{k}")
     assert mapping and all(k[1] in "MCU" for k in mapping)
+
+
+def test_missing_tokens_reports_absence_not_order() -> None:
+    # The cite is masked in the first pass, the arXiv id in the second:
+    # creation order (C, U) differs from text order (U, C).
+    masked, mapping = mask_translatable("See arXiv:2401.12345 and \\cite{k}.")
+    assert list(mapping) == ["⟦C1⟧", "⟦U2⟧"]
+    assert masked.index("⟦U2⟧") < masked.index("⟦C1⟧")
+    assert missing_tokens(masked, list(mapping)) == []
+    # A translation may reorder placeholders (target language syntax).
+    assert missing_tokens("см. ⟦C1⟧ и ⟦U2⟧", list(mapping)) == []
+    assert missing_tokens("только ⟦U2⟧", list(mapping)) == ["⟦C1⟧"]
 
 
 @pytest.mark.parametrize("env", ["equation", "align*", "gather", "cases", "pmatrix"])

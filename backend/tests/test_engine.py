@@ -57,6 +57,15 @@ The transformer uses attention \cite{vaswani2017}.
 \end{document}
 """
 
+# The arXiv id (U) precedes the cite (C) in the text but is masked after it.
+ORDER_TEX = r"""\documentclass{article}
+\begin{document}
+The method was introduced in arXiv:2401.12345 and is cited as \cite{smith2020}.
+
+We compute the loss function with gradient descent.
+\end{document}
+"""
+
 
 def make_tar_gz(entries: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
@@ -653,3 +662,47 @@ async def test_usage_accounted_exactly_under_concurrency(queue, latex_source, st
     # one 100/50 usage per translated block + one for the glossary call
     assert result.tokens_used["prompt_tokens"] == (expected_blocks + 1) * 100
     assert result.tokens_used["completion_tokens"] == (expected_blocks + 1) * 50
+
+
+def test_split_translation_matches_markers_by_label() -> None:
+    chunk = _Chunk(texts=["a", "b", "c"], mappings=[{}, {}, {}])
+    # a model preamble before the first marker is dropped
+    assert chunk.split_translation("Here is the translation:\n⟦B1⟧ x ⟦B2⟧ y ⟦B3⟧ z") == [
+        "x",
+        "y",
+        "z",
+    ]
+    # reordered, duplicated or missing markers are rejected instead of
+    # silently assigning translations to the wrong blocks
+    assert chunk.split_translation("⟦B1⟧ x ⟦B3⟧ z ⟦B2⟧ y") is None
+    assert chunk.split_translation("⟦B1⟧ x ⟦B1⟧ y ⟦B2⟧ z") is None
+    assert chunk.split_translation("⟦B1⟧ x ⟦B2⟧ y") is None
+
+
+def test_valid_parts_accepts_reordered_placeholders() -> None:
+    engine = TranslationEngine(FakeProvider())
+    chunk = _Chunk(
+        texts=["⟦M1⟧ is solved via ⟦C2⟧"],
+        mappings=[{"⟦M1⟧": "$x$", "⟦C2⟧": "\\ref{a}"}],
+    )
+    # target-language syntax may swap two placeholders within a sentence
+    assert engine._valid_parts(chunk, ["Для ⟦C2⟧ требуется ⟦M1⟧"])
+    assert not engine._valid_parts(chunk, ["Требуется только ⟦M1⟧"])
+
+
+async def test_placeholder_creation_order_does_not_fail_translation(queue, storage) -> None:
+    """Regression: mapping order (C before U) differs from text order, so a
+    faithful answer used to be rejected as having dropped a placeholder."""
+    source = make_tar_gz({"src/main.tex": ORDER_TEX.encode()})
+    provider = FakeProvider()
+    engine = TranslationEngine(provider, storage=storage, arxiv=FakeArxiv(source=source))
+    result, _ = await _run(engine, task_id="t-token-order")
+    assert result.mode == "latex"
+    assert provider.translate_calls == 1, "a faithful answer needs no strict retry or bisection"
+
+    import pymupdf
+
+    stored = storage.read_bytes(result.file_path.split("/"))
+    with pymupdf.open(stream=stored, filetype="pdf") as doc:
+        text = "".join(page.get_text() for page in doc)
+    assert "2401.12345" in text
