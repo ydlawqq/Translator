@@ -18,6 +18,18 @@ def test_injects_fontenc_and_babel_after_documentclass(tmp_path: Path) -> None:
     assert patched.count("\\usepackage[russian]{babel}") == 1
 
 
+def test_indented_documentclass_is_found(tmp_path: Path) -> None:
+    """Regression: a leading space before \\documentclass (seen in arXiv
+    sources) put the packages before the class, a fatal LaTeX error."""
+    tex = _write(
+        tmp_path,
+        "% header\n  \\documentclass[twocolumn]{dccpaper}\n\\begin{document}\nПривет\n\\end{document}\n",
+    )
+    assert ensure_babel_support(tex, "ru") is True
+    patched = tex.read_text(encoding="utf-8")
+    assert patched.index("\\documentclass[twocolumn]") < patched.index("\\usepackage[T2A]{fontenc}")
+
+
 def test_english_is_noop(tmp_path: Path) -> None:
     source = "\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n"
     tex = _write(tmp_path, source)

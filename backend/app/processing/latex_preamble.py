@@ -23,7 +23,7 @@ _LATIN_BABEL = {
 
 _BABEL_RE = re.compile(r"^.*\\usepackage(?:\[([^\]]*)\])?\{babel\}", re.MULTILINE)
 _FONTENC_RE = re.compile(r"^.*\\usepackage\[([^\]]*)\]\{fontenc\}", re.MULTILINE)
-_DOCCLASS_RE = re.compile(r"^\\documentclass.*$", re.MULTILINE)
+_DOCCLASS_RE = re.compile(r"^[ \t]*\\documentclass.*$", re.MULTILINE)
 
 
 def ensure_babel_support(main_tex: Path, language_code: str) -> bool:
